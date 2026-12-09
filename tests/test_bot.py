@@ -182,10 +182,91 @@ def test_search_and_html_escape(tmp_path):
 def test_extract_html():
     html = """<html><head><title>T</title><meta property="og:title" content="좋은 글">
     <script>var x=1</script></head><body><nav>메뉴</nav><article><h1>제목</h1><p>본문 &amp; 내용</p></article></body></html>"""
-    title, text = extract(html)
+    title, text, description = extract(html)
     assert title == "좋은 글"
     assert "본문 & 내용" in text and "메뉴" not in text and "var x" not in text
 
 
 def test_find_urls_trims_punctuation():
     assert find_urls("봐봐 https://a.com/x). 그리고 http://b.jp/y") == ["https://a.com/x", "http://b.jp/y"]
+
+
+def test_seconds_reminder_receipt_shows_seconds(tmp_path):
+    bot, tg, clock = make_bot(tmp_path)
+    run(bot.capture("30초 뒤 라면"))
+    assert "오늘 10:00:30" in tg.sent[-1][1]
+    clock.now += timedelta(seconds=30)
+    run(bot.fire_due())
+    assert "⏰ 라면" in tg.sent[-1][1]
+
+
+def test_next_due_for_the_reminder_loop(tmp_path):
+    bot, _, _ = make_bot(tmp_path)
+    assert bot.db.next_due() is None
+    run(bot.capture("내일 3시 치과"))
+    run(bot.capture("30초 뒤 라면"))
+    assert bot.db.next_due() == datetime(2026, 12, 9, 10, 0, 30, tzinfo=KST)
+
+
+class FakeLLM:
+    def __init__(self, text="", data=None):
+        self.text = text
+        self.data = data or {"is_reminder": False, "datetime": "", "recurrence": "none", "text": ""}
+        self.systems = []
+
+    async def chat_text(self, system, user, timeout=300.0):
+        self.systems.append(system)
+        return self.text
+
+    async def chat_json(self, system, user, schema, timeout=120.0):
+        self.systems.append(system)
+        return self.data
+
+
+def test_llm_reminder_prompt_has_60_day_table(tmp_path):
+    bot, _, _ = make_bot(tmp_path)
+    bot.llm = FakeLLM()
+    run(bot.capture("크리스마스 이브 저녁에 케이크 찾기"))  # no rule match, but "저녁" is a hint
+    system = bot.llm.systems[-1]
+    assert "2026-12-09 수 (오늘)" in system
+    assert "2027-02-06 토" in system and "2027-02-07" not in system
+
+
+def test_link_summary_keeps_description_and_drops_unsourced_numbers(tmp_path, monkeypatch):
+    from inbox import links
+    from inbox.bot import link_text
+
+    page = ("新宿の新しいカフェ", "新宿駅から徒歩5分。コーヒーは1杯６００円。", "新宿駅近くのカフェ紹介")
+
+    async def fake_fetch(url, client):
+        return page
+
+    monkeypatch.setattr(links, "fetch", fake_fetch)
+    bot, tg, _ = make_bot(tmp_path)
+    bot.client = object()
+    bot.llm = FakeLLM("• 신주쿠(新宿)역에서 걸어서 5분 거리의 카페\n• 커피는 한 잔 600엔(약 5,500원)\n• 분위기가 좋다")
+    run(bot.capture("https://cafe.example/x"))
+    item_id = bot.db.recent("link")[0]["id"]
+    run(bot.process_link(item_id))
+    row = bot.db.get(item_id)
+    assert row["summary_status"] == "done"
+    assert row["summary"].splitlines() == [
+        "📄 新宿駅近くのカフェ紹介",
+        "• 신주쿠(新宿)역에서 걸어서 5분 거리의 카페",
+        "• 분위기가 좋다",  # 5,500원 is not in the page → whole line dropped
+    ]
+    assert "숫자" in bot.llm.systems[-1] and "新宿" in bot.llm.systems[-1]
+    assert "📄 新宿駅近くのカフェ紹介" in link_text(row)
+
+
+def test_keep_sourced_numbers():
+    from inbox.links import keep_sourced_numbers
+
+    src = "価格は１,２００円、2026年12月9日発売。"
+    assert keep_sourced_numbers("• 1,200엔\n• 2026년 12월 9일 발매", src) == "• 1,200엔\n• 2026년 12월 9일 발매"
+    assert keep_sourced_numbers("• 약 11,000원", src) == ""
+
+
+def test_extract_description():
+    html = '<html><head><meta name="description" content="  한 줄\n 설명 "></head><body><p>본문</p></body></html>'
+    assert extract(html)[2] == "한 줄 설명"

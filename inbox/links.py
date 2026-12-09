@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import codecs
 import re
+import unicodedata
 from html.parser import HTMLParser
 from typing import List, Optional, Tuple
 
@@ -59,8 +60,8 @@ class _Extractor(HTMLParser):
             self.parts.append(data)
 
 
-def extract(html: str) -> Tuple[str, str]:
-    """Return (title, readable text) from an HTML page."""
+def extract(html: str) -> Tuple[str, str, str]:
+    """Return (title, readable text, meta description) from an HTML page."""
     p = _Extractor()
     try:
         p.feed(html)
@@ -70,9 +71,10 @@ def extract(html: str) -> Tuple[str, str]:
     title = re.sub(r"\s+", " ", p.og_title or p.title).strip()
     lines = (re.sub(r"\s+", " ", line).strip() for line in "".join(p.parts).split("\n"))
     text = "\n".join(line for line in lines if line)
-    if p.description and len(text) < 200:
-        text = (p.description.strip() + "\n" + text).strip()
-    return title[:300], text
+    description = re.sub(r"\s+", " ", p.description).strip()
+    if description and len(text) < 200:
+        text = (description + "\n" + text).strip()
+    return title[:300], text, description[:300]
 
 
 def _sniff_charset(head: bytes) -> Optional[str]:
@@ -87,12 +89,12 @@ def _sniff_charset(head: bytes) -> Optional[str]:
     return name
 
 
-async def fetch(url: str, client: httpx.AsyncClient) -> Tuple[str, str]:
+async def fetch(url: str, client: httpx.AsyncClient) -> Tuple[str, str, str]:
     headers = {"User-Agent": USER_AGENT, "Accept-Language": "ko,ja;q=0.9,en;q=0.8"}
     async with client.stream("GET", url, headers=headers, follow_redirects=True, timeout=15) as resp:
         resp.raise_for_status()
         if "html" not in resp.headers.get("content-type", ""):
-            return "", ""
+            return "", "", ""
         buf = bytearray()
         async for chunk in resp.aiter_bytes():
             buf.extend(chunk)
@@ -100,3 +102,21 @@ async def fetch(url: str, client: httpx.AsyncClient) -> Tuple[str, str]:
                 break
         encoding = resp.charset_encoding or _sniff_charset(bytes(buf)) or "utf-8"
     return extract(bytes(buf).decode(encoding, errors="replace"))
+
+
+# ------------------------------------------------------------ number check
+
+_NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def _numbers(text: str) -> set:
+    """Numbers in text, full-width digits folded and thousands separators dropped ("１,２００" → "1200")."""
+    return {n.replace(",", "") for n in _NUM_RE.findall(unicodedata.normalize("NFKC", text))}
+
+
+def keep_sourced_numbers(summary: str, source: str) -> str:
+    """Drop summary lines that carry a number the source does not: a small model
+    converts, rounds or invents figures, and a wrong price or date is worse than none."""
+    allowed = _numbers(source)
+    kept = [line for line in summary.splitlines() if _numbers(line) <= allowed]
+    return "\n".join(line for line in kept if line.strip())

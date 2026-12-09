@@ -286,3 +286,31 @@ def test_server_command(tmp_path):
     write(bot, status(clock.now))
     asyncio.run(bot.handle_update({"update_id": 1, "message": {"chat": {"id": 42}, "text": "/server"}}))
     assert "서버 상태" in tg.sent[-1][1]
+
+
+def test_hub_containers_get_friendly_names(tmp_path):
+    bot, _, clock = setup(tmp_path)
+    data = status(clock.now)
+    data["containers"] += [
+        {"name": "hub-backend-app", "state": "running", "domain": "api.hub.example.app"},
+        {"name": "hub-frontend-app", "state": "exited"},
+    ]
+    write(bot, data)
+    text = bot.server_summary()
+    assert "🟢 Hub 서버 (api.hub.example.app)" in text
+    assert "🔴 Hub 화면 (exited)" in text
+    assert "hub-backend-app" not in text and "hub-frontend-app" not in text
+    assert "study.hgu.app" in text  # others unchanged
+    tick(bot)
+    assert "Hub 화면 — exited 상태" in alerts(bot.tg)[-1]
+
+
+def test_unattended_upgrades_last_installed(tmp_path):
+    bot, _, clock = setup(tmp_path)
+    data = status(clock.now)
+    data["unattended_upgrades"] = {"last_check": "2026-12-09T05:50:16Z", "last_installed": "2026-12-05T21:10:00Z"}
+    write(bot, data)
+    assert "자동 업데이트</b> 확인 12/09 14:50 · 마지막 설치 12/06 06:10" in bot.server_summary()
+    data["unattended_upgrades"]["last_installed"] = None
+    write(bot, data)
+    assert "마지막 설치 모름" in bot.server_summary()

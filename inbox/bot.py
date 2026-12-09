@@ -68,7 +68,10 @@ REMINDER_SCHEMA = {
 
 SUMMARY_SYSTEM = (
     "너는 웹페이지 요약기다. 주어진 글을 한국어로 3줄 이내로 요약한다. "
-    "각 줄은 '• '로 시작하고, 원문이 일본어나 영어여도 한국어로 쓴다. 요약 외의 말은 하지 않는다."
+    "각 줄은 '• '로 시작하고, 원문이 일본어나 영어여도 한국어로 쓴다. 요약 외의 말은 하지 않는다. "
+    "숫자(금액, 날짜, 시각, 수량, 비율)는 원문에 적힌 숫자를 그대로만 쓴다. "
+    "계산, 환산, 반올림, 추정을 하지 않고, 원문에 없는 숫자는 쓰지 않는다. "
+    "원문에 한자로 적힌 지명은 한국어 읽기 뒤에 괄호로 원문 한자를 붙인다. 예: 신주쿠(新宿), 교토(京都)."
 )
 
 
@@ -96,6 +99,7 @@ class InboxBot:
         self.started_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         self.is_leader = False
         self._wake_links: Optional[asyncio.Event] = None  # created in start(), inside the loop
+        self._wake_reminders: Optional[asyncio.Event] = None
         self.last_poll_ok: Optional[datetime] = None
 
     # ------------------------------------------------------------ basics
@@ -123,6 +127,7 @@ class InboxBot:
 
     def start(self) -> List["asyncio.Task[None]"]:
         self._wake_links = asyncio.Event()
+        self._wake_reminders = asyncio.Event()
         self.refresh_lease()
         return [
             asyncio.create_task(self._lease_loop()),
@@ -274,6 +279,8 @@ class InboxBot:
 
         if parsed:
             item_id = self.db.add_reminder(parsed.body, parsed.due, parsed.recur, raw=text)
+            if self._wake_reminders is not None:
+                self._wake_reminders.set()  # a "30초 뒤" reminder must not wait for the next tick
             when = fmt_due(parsed.due, self.now())
             label = recur_label(parsed.recur)
             head = f"⏰ {when}" + (f" · 🔁 {label}" if label else "")
@@ -317,7 +324,9 @@ class InboxBot:
             "datetime은 현지 시각 YYYY-MM-DDTHH:MM 형식(시각이 없으면 09:00). "
             "반복이면 recurrence를 daily, weekdays, weekends, weekly:N(월=0…일=6), monthly:N(일자, 말일=31) 중 하나로, "
             "반복이 아니면 none. text에는 시간 표현을 뺀 할 일만 쓴다. "
-            "일정이 아니면 is_reminder=false, datetime과 text는 빈 문자열, recurrence는 none."
+            "일정이 아니면 is_reminder=false, datetime과 text는 빈 문자열, recurrence는 none. "
+            "날짜와 요일은 직접 계산하지 말고 아래 표에서 찾는다.\n\n"
+            f"오늘부터 60일 날짜·요일 표:\n{timeparse.date_table(now.date(), 60)}"
         )
         try:
             data = await self.llm.chat_json(system, text, REMINDER_SCHEMA)
@@ -500,7 +509,25 @@ class InboxBot:
                     await self.check_server()
                 except Exception:
                     log.exception("reminder tick failed")
-            await asyncio.sleep(TICK_SECONDS)
+            await self._sleep_until_next_reminder()
+
+    async def _sleep_until_next_reminder(self) -> None:
+        """Sleep one tick, or less when a reminder is due sooner (second-level reminders)."""
+        assert self._wake_reminders is not None
+        self._wake_reminders.clear()  # before reading the DB, so a reminder added meanwhile still wakes us
+        wait = float(TICK_SECONDS)
+        try:
+            nxt = self.db.next_due()
+        except Exception:
+            nxt = None
+        if nxt is not None:
+            ahead = (nxt - datetime.now(timezone.utc)).total_seconds()
+            if ahead > 0:  # an overdue one that failed to send waits a full tick before retrying
+                wait = min(wait, ahead + 0.2)
+        try:
+            await asyncio.wait_for(self._wake_reminders.wait(), timeout=wait)
+        except asyncio.TimeoutError:
+            pass
 
     async def fire_due(self) -> None:
         if self.tg is None or self.chat is None:
@@ -627,10 +654,10 @@ class InboxBot:
         if row is None or row["status"] == "deleted" or row["summary_status"] != "pending":
             return
         message_id = row["tg_message_id"]
-        title, text = "", ""
+        title, text, description = "", "", ""
         if self.client is not None:
             try:
-                title, text = await links.fetch(row["url"], self.client)
+                title, text, description = await links.fetch(row["url"], self.client)
             except Exception as e:
                 log.info("fetch %s failed: %r", item_id, e)
         summary: Optional[str] = None
@@ -640,11 +667,19 @@ class InboxBot:
             status = "skipped"
         else:
             try:
-                summary = (await self.llm.chat_text(SUMMARY_SYSTEM, f"제목: {title}\n\n{text[:6000]}"))[:800]
+                source = f"제목: {title}\n\n{text[:6000]}"
+                raw = await self.llm.chat_text(SUMMARY_SYSTEM, source)
+                kept = links.keep_sourced_numbers(raw, f"{source}\n{description}")
+                dropped = sum(1 for x in raw.splitlines() if x.strip()) - sum(1 for x in kept.splitlines() if x.strip())
+                if dropped:
+                    log.info("summary %s: dropped %d line(s) with numbers not in the page", item_id, dropped)
+                summary = kept[:800] or None
                 status = "done"
             except Exception as e:
                 log.warning("summary %s failed: %r", item_id, e)
                 status = "failed"
+        if description and description != title:  # the page's own one-line description, untranslated, above the summary
+            summary = f"📄 {description}" + (f"\n{summary}" if summary else "")
         self.db.update_link(item_id, title or None, summary, status)
 
         row = self.db.get(item_id)
@@ -658,7 +693,7 @@ def link_text(row: Row) -> str:
         parts.append(f"📝 {escape(row['body'])}")
     if row["summary"]:
         parts.append("\n" + escape(row["summary"]))
-    elif row["summary_status"] == "failed":
+    if row["summary_status"] == "failed":
         parts.append("<i>요약 실패</i>")
     return "\n".join(parts)
 

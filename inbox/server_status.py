@@ -20,6 +20,8 @@ DISK_ALERT_PCT = 85
 RESTART_QUIET = timedelta(minutes=10)    # a restart_count increase stays a problem this long
 COLLECTOR_KEY = "collector"
 UNKNOWN = "모름"
+# Friendly names for containers, by container name or app. The domain, when known, goes in brackets.
+DISPLAY_NAMES = {"hub-backend-app": "Hub 서버", "hub-frontend-app": "Hub 화면"}
 
 
 def parse_utc(value: Any) -> Optional[datetime]:
@@ -135,6 +137,19 @@ def _pick_containers(raw: List[Any]) -> Dict[str, Dict[str, Any]]:
     return best
 
 
+def _is_domain(x: Any) -> bool:
+    return isinstance(x, str) and "." in x and " " not in x
+
+
+def display_name(key: str, c: Dict[str, Any]) -> str:
+    """'Hub 서버 (hub.example.app)' for known containers; otherwise the key (app or name) as before."""
+    name = DISPLAY_NAMES.get(key) or DISPLAY_NAMES.get(str(c.get("name") or ""))
+    if not name:
+        return key
+    domain = next((d for d in (c.get("domain"), c.get("app")) if _is_domain(d)), None)
+    return f"{name} ({domain})" if domain else name
+
+
 def evaluate(status: Status, memory: Dict[str, Any], now: datetime) -> Tuple[Dict[str, Problem], Dict[str, Any]]:
     """Problems in a fresh, readable status, and the updated restart_count memory
     ({display key: {"name", "restart_count", "last_increase"}})."""
@@ -166,7 +181,7 @@ def evaluate(status: Status, memory: Dict[str, Any], now: datetime) -> Tuple[Dic
         if inc and now - inc < RESTART_QUIET:
             reasons.append(f"재시작 횟수 증가 ({rc}회)")
         if reasons:
-            problems[f"container:{key}"] = Problem(f"container:{key}", key, ", ".join(reasons))
+            problems[f"container:{key}"] = Problem(f"container:{key}", display_name(key, c), ", ".join(reasons))
 
     for mount, d in _dict(host.get("disk")).items():
         pct = _num(_dict(d).get("used_pct"))
@@ -269,7 +284,7 @@ def summary_text(status: Status, problems: Dict[str, Problem], now: datetime, tz
         state = c.get("state")
         icon = "🔴" if f"container:{key}" in problems else ("🟢" if state == "running" else "⚪")
         extra = "" if state == "running" else f" ({escape(str(state)) if state else UNKNOWN})"
-        lines.append(f"{icon} {escape(key)}{extra}")
+        lines.append(f"{icon} {escape(display_name(key, c))}{extra}")
 
     backups = _dict(data.get("backups"))
     if backups:
@@ -292,7 +307,16 @@ def summary_text(status: Status, problems: Dict[str, Problem], now: datetime, tz
 
     uu = _dict(data.get("unattended_upgrades"))
     if uu:
-        lines.append(f"<b>자동 업데이트</b> {local(parse_utc(uu.get('last_run')), tz)} · {escape(str(uu.get('result') or UNKNOWN))}")
+        if "last_check" in uu or "last_installed" in uu:
+            text = (
+                f"확인 {local(parse_utc(uu.get('last_check') or uu.get('last_run')), tz)}"
+                f" · 마지막 설치 {local(parse_utc(uu.get('last_installed')), tz)}"
+            )
+        else:  # older collector: one timestamp only
+            text = local(parse_utc(uu.get("last_run")), tz)
+        if uu.get("result"):
+            text += f" · {escape(str(uu['result']))}"
+        lines.append(f"<b>자동 업데이트</b> {text}")
 
     errors = _list(data.get("errors"))
     if errors:

@@ -211,6 +211,13 @@ class DB:
                 (utc_iso(now),),
             ).fetchall()
 
+    def next_due(self) -> Optional[datetime]:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT MIN(due_at) AS due FROM items WHERE kind = 'reminder' AND status = 'active'"
+            ).fetchone()
+        return from_iso(row["due"]) if row and row["due"] else None
+
     def reminders_between(self, start: datetime, end: datetime) -> List[Row]:
         with self._conn() as c:
             return c.execute(

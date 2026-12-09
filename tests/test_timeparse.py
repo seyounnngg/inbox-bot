@@ -122,3 +122,34 @@ def test_korean_number_words(text, due, body):
 @pytest.mark.parametrize("text", ["한시적으로 할인", "이분이 오면 연락", "세 시간 동안 공부함", "네 알겠습니다"])
 def test_number_words_inside_normal_words_stay(text):
     assert parse(text, NOW) is None
+
+
+@pytest.mark.parametrize(
+    "text, due, body",
+    [
+        ("30초 뒤 라면 확인", datetime(2026, 12, 9, 10, 0, 30, tzinfo=KST), "라면 확인"),
+        ("1분 30초 후에 불 끄기", datetime(2026, 12, 9, 10, 1, 30, tzinfo=KST), "불 끄기"),
+        ("삼십 초 뒤 확인", datetime(2026, 12, 9, 10, 0, 30, tzinfo=KST), "확인"),
+        ("90초 뒤 계란", datetime(2026, 12, 9, 10, 1, 30, tzinfo=KST), "계란"),
+    ],
+)
+def test_seconds(text, due, body):
+    assert has_hint(text)
+    p = parse(text, NOW)
+    assert p is not None, text
+    assert (p.due, p.recur, p.body) == (due, None, body)
+
+
+def test_zero_seconds_is_not_a_reminder():
+    assert parse("0초 뒤 확인", NOW) is None
+
+
+def test_date_table():
+    from inbox.timeparse import date_table
+
+    lines = date_table(NOW.date(), 60).splitlines()
+    assert len(lines) == 60
+    assert lines[0] == "2026-12-09 수 (오늘)"
+    assert lines[1] == "2026-12-10 목 (내일)"
+    assert lines[4] == "2026-12-13 일"
+    assert lines[-1] == "2027-02-06 토"

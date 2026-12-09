@@ -23,7 +23,7 @@ _PAST_RE = re.compile(r"어제|그제|그저께|지난\s*주|지난\s*달|작년
 _HINT_RE = re.compile(
     r"오늘|내일|모레|글피|요일|주말|다음\s*주|다음\s*달|이번\s*주|이번\s*달|월말|말일|연말|"
     r"매일|매주|매달|매월|마다|아침|점심|저녁|오전|오후|새벽|이따|"
-    r"\d+\s*시(?!간)|\d{1,2}:\d{2}|\d+\s*(?:분|시간|일|주)\s*(?:뒤|후)|\d+\s*월\s*\d+\s*일"
+    r"\d+\s*시(?!간)|\d{1,2}:\d{2}|\d+\s*(?:초|분|시간|일|주)\s*(?:뒤|후)|\d+\s*월\s*\d+\s*일"
 )
 
 
@@ -36,7 +36,7 @@ _NATIVE_RE = re.compile(
 )
 _SINO_DIGIT = {"일": 1, "이": 2, "삼": 3, "사": 4, "오": 5, "육": 6, "칠": 7, "팔": 8, "구": 9}
 _SINO = r"(?:[이삼사오육칠팔구]?십[일이삼사오육칠팔구]?|[일이삼사오육칠팔구])"
-_SINO_MINUTE_RE = re.compile(rf"(?<![가-힣])({_SINO})\s*(?=분(?:\s*(?:뒤|후|에)|\s|$))")
+_SINO_MINUTE_RE = re.compile(rf"(?<![가-힣])({_SINO})\s*(?=(?:분|초)(?:\s*(?:뒤|후|에)|\s|$|\s*{_SINO}\s*초))")
 _SINO_REL_RE = re.compile(rf"(?<![가-힣])({_SINO})\s*(?=(?:일|주)\s*(?:뒤|후))")
 _SINO_DATE_RE = re.compile(rf"(?<![가-힣])({_SINO})\s*월\s*({_SINO})\s*일")
 
@@ -98,6 +98,13 @@ def parse(text: str, now: datetime, default_time: time = time(9, 0)) -> Optional
 
     recur = _take_recurrence(w)
 
+    sec = None if recur else w.take(r"(?:(\d+)\s*분\s*)?(\d+)\s*초\s*(?:뒤|후)(?:에)?")
+    if sec:
+        delta = timedelta(minutes=int(sec.group(1) or 0), seconds=int(sec.group(2)))
+        if delta <= timedelta(0):
+            return None
+        return Parsed(now + delta, None, _clean(w.s, text))
+
     rel = w.take(r"(\d+)\s*(분|시간|일|주)(\s*반)?\s*(?:뒤|후)(?:에)?")
     if rel and not recur and rel.group(2) in ("분", "시간"):
         n = int(rel.group(1))
@@ -157,6 +164,15 @@ def parse(text: str, now: datetime, default_time: time = time(9, 0)) -> Optional
         due = _earliest_future(tm, now, days=(0, 1))
         return Parsed(due, None, body) if due else None
     return None
+
+
+def date_table(today: date, days: int = 60) -> str:
+    """'2026-12-09 수 (오늘)' lines from today on, for the LLM: small models get weekdays wrong."""
+    names = {0: " (오늘)", 1: " (내일)", 2: " (모레)"}
+    return "\n".join(
+        f"{d:%Y-%m-%d} {WEEKDAYS[d.weekday()]}{names.get(i, '')}"
+        for i, d in ((i, today + timedelta(days=i)) for i in range(days))
+    )
 
 
 # ---------------------------------------------------------------- recurrence

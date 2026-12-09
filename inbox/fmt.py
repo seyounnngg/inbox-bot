@@ -10,6 +10,8 @@ def fmt_due(due: datetime, now: datetime) -> str:
     """'오늘 15:00', '내일 09:00', '12/12(토) 19:00' — both args in local time."""
     d, today = due.date(), now.date()
     hm = due.strftime("%H:%M")
+    if due.second and timedelta(0) <= due - now < timedelta(minutes=10):
+        hm = due.strftime("%H:%M:%S")  # "30초 뒤" reminders
     if d == today:
         return f"오늘 {hm}"
     if d == today + timedelta(days=1):
