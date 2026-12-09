@@ -588,14 +588,22 @@ class InboxBot:
         return server_status.summary_text(status, problems, now, self.s.tz)
 
     async def check_server(self) -> None:
-        """Alert on ok→problem and problem→ok transitions only (state kept in the DB)."""
+        """Alert on ok→problem and problem→ok transitions only (state kept in the DB).
+
+        A transition is alerted only once two consecutive collections (status.json files
+        with different generated_at) agree on it: a Hub build briefly shows a container as
+        exited for a second, and one snapshot of that must not page anyone. The collector
+        problem itself is the exception: while collection is stopped there is no second
+        snapshot to wait for (and it already needs generated_at to be 3 minutes old).
+        /server is not debounced; it shows the latest snapshot as is."""
         if self.chat is None:
             return
         now = self.now()
         raw = self.db.kv_get(SERVER_STATE_KEY)
         state = self._server_state()
         seen = bool(state.get("seen"))
-        prev: Dict[str, str] = dict(state.get("problems") or {})
+        alerted: Dict[str, str] = dict(state.get("problems") or {})       # key → label, as last alerted
+        pending_prev: Dict[str, Any] = dict(state.get("pending") or {})   # key → {"bad", "gen"}: seen once
         memory: Dict[str, Any] = dict(state.get("containers") or {})
 
         status = server_status.load(self.s.status_path, now)
@@ -604,17 +612,42 @@ class InboxBot:
         if status.exists and status.transient and not status.stale:
             return  # unreadable but recent (e.g. caught mid-write): look again next tick
 
+        gen: Optional[str] = None
         if not status.exists or status.stale or status.error:
-            # Collection stopped: freeze what we knew, add the collector problem.
-            current = {k: server_status.Problem(k, label, "") for k, label in prev.items()}
+            # Collection stopped: freeze what we knew (alerts and half-confirmed ones), add the collector problem.
+            current = {k: server_status.Problem(k, label, "") for k, label in alerted.items()}
             c = server_status.collector_problem(status)
             current[c.key] = c
+            pending = {k: v for k, v in pending_prev.items() if k != server_status.COLLECTOR_KEY}
         else:
             current, memory = server_status.evaluate(status, memory, now)
+            assert status.generated_at is not None  # a fresh status always has one
+            gen = status.generated_at.astimezone(timezone.utc).isoformat()
+            pending = {}
 
-        broken = [p for k, p in current.items() if k not in prev]
-        recovered = [label for k, label in prev.items() if k not in current]
-        new_state = {"seen": True, "problems": {k: p.label for k, p in current.items()}, "containers": memory}
+        broken: List[server_status.Problem] = []
+        recovered: List[str] = []
+        new_alerted = {k: (current[k].label if k in current else label) for k, label in alerted.items()}
+        for key in sorted(set(current) ^ set(alerted)):
+            bad = key in current
+            if gen is None:
+                confirmed = key == server_status.COLLECTOR_KEY  # only the collector can change while stopped
+            else:
+                p = pending_prev.get(key)
+                same_way = isinstance(p, dict) and p.get("bad") is bad
+                confirmed = same_way and p.get("gen") != gen
+                if not confirmed:
+                    pending[key] = p if same_way and p.get("gen") == gen else {"bad": bad, "gen": gen}
+            if not confirmed:
+                continue
+            if bad:
+                broken.append(current[key])
+                new_alerted[key] = current[key].label
+            else:
+                recovered.append(alerted[key])
+                del new_alerted[key]
+
+        new_state = {"seen": True, "problems": new_alerted, "pending": pending, "containers": memory}
         new_raw = json.dumps(new_state, ensure_ascii=False, sort_keys=True)
         if new_raw == (raw or ""):
             return

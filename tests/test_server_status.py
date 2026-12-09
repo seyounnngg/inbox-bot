@@ -131,110 +131,160 @@ def test_stale_file_is_flagged(tmp_path):
 # ----------------------------------------------------------------- alerts
 
 
-def test_alert_once_on_failure_and_once_on_recovery(tmp_path):
-    bot, tg, clock = setup(tmp_path)
-    write(bot, status(clock.now))
+def collect(bot, clock, data=None, **changes):
+    """One collection: a minute later, a new status.json (new generated_at), then one bot tick."""
+    clock.now += timedelta(minutes=1)
+    write(bot, data if data is not None else status(clock.now, **changes))
     tick(bot)
+
+
+def test_alert_needs_two_collections_and_so_does_recovery(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    collect(bot, clock)
     assert alerts(tg) == []
 
-    write(bot, status(clock.now, containers__1__state="exited"))
-    tick(bot)
+    collect(bot, clock, containers__1__state="exited")
+    tick(bot)  # same file seen again: still one collection
+    assert alerts(tg) == []
+    collect(bot, clock, containers__1__state="exited")
     tick(bot)  # same problem again: no repeat
     (alert,) = alerts(tg)
     assert "이상</b>: study.hgu.app — exited 상태" in alert
+    collect(bot, clock, containers__1__state="exited")
+    assert len(alerts(tg)) == 1
 
-    write(bot, status(clock.now))
+    collect(bot, clock)
     tick(bot)
+    assert len(alerts(tg)) == 1  # one healthy collection is not a recovery yet
+    assert "🟢 study.hgu.app" in bot.server_summary()  # /server is not debounced
+    collect(bot, clock)
     assert len(alerts(tg)) == 2 and "회복</b>: study.hgu.app" in alerts(tg)[-1]
+
+
+def test_one_collection_blip_during_hub_build_is_not_alerted(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    collect(bot, clock)
+    collect(bot, clock, containers__1__state="exited")  # a build shows the container exited for a second
+    assert "🔴 study.hgu.app (exited)" in bot.server_summary()  # shown right away on /server
+    collect(bot, clock)
+    collect(bot, clock, containers__1__state="exited")  # not consecutive with the first one
+    collect(bot, clock)
+    assert alerts(tg) == []
+
+
+def test_recovery_blip_does_not_send_a_recovery(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    collect(bot, clock, containers__1__state="exited")
+    collect(bot, clock, containers__1__state="exited")
+    assert len(alerts(tg)) == 1
+    collect(bot, clock)  # running for one collection only
+    collect(bot, clock, containers__1__state="exited")
+    collect(bot, clock, containers__1__state="exited")
+    assert len(alerts(tg)) == 1  # neither a recovery nor a second "broken"
 
 
 def test_restart_count_increase_is_a_problem_until_quiet(tmp_path):
     bot, tg, clock = setup(tmp_path)
-    write(bot, status(clock.now))
-    tick(bot)
-    write(bot, status(clock.now, containers__0__restart_count=2))
-    tick(bot)
+    collect(bot, clock)
+    collect(bot, clock, containers__0__restart_count=2)
+    collect(bot, clock, containers__0__restart_count=2)
     (alert,) = alerts(tg)
     assert "ollama — 재시작 횟수 증가 (2회)" in alert
     tick(bot)
     assert len(alerts(tg)) == 1
 
-    clock.now += timedelta(minutes=11)
-    write(bot, status(clock.now, containers__0__restart_count=2))
-    tick(bot)
+    clock.now += timedelta(minutes=10)
+    collect(bot, clock, containers__0__restart_count=2)
+    collect(bot, clock, containers__0__restart_count=2)
     assert "회복</b>: ollama" in alerts(tg)[-1]
 
 
 def test_redeploy_resets_restart_count_without_alert(tmp_path):
     bot, tg, clock = setup(tmp_path)
-    write(bot, status(clock.now, containers__1__restart_count=3))
-    tick(bot)
-    write(bot, status(clock.now, containers__1__name="web-1796900000000", containers__1__restart_count=0))
-    tick(bot)
+    collect(bot, clock, containers__1__restart_count=3)
+    collect(bot, clock, containers__1__name="web-1796900000000", containers__1__restart_count=0)
+    collect(bot, clock, containers__1__name="web-1796900000000", containers__1__restart_count=0)
     assert alerts(tg) == []
 
 
 def test_old_container_during_redeploy_overlap_is_ignored(tmp_path):
     bot, tg, clock = setup(tmp_path)
-    data = status(clock.now)
-    data["containers"][1].update(started_at="2026-12-08T00:00:00Z", state="exited")
-    data["containers"].append({"name": "web-1796900000000", "app": "study.hgu.app", "state": "running",
-                               "restart_count": 0, "started_at": "2026-12-09T09:09:00Z"})
-    write(bot, data)
-    tick(bot)
+    for _ in range(2):
+        clock.now += timedelta(minutes=1)
+        data = status(clock.now)
+        data["containers"][1].update(started_at="2026-12-08T00:00:00Z", state="exited")
+        data["containers"].append({"name": "web-1796900000000", "app": "study.hgu.app", "state": "running",
+                                   "restart_count": 0, "started_at": "2026-12-09T09:09:00Z"})
+        collect(bot, clock, data)
     assert alerts(tg) == []
     assert "컨테이너</b> 2/2 실행 중" in bot.server_summary()
 
 
 def test_each_rule_from_the_spec(tmp_path):
     bot, tg, clock = setup(tmp_path)
-    write(bot, status(clock.now))
-    tick(bot)
-    data = status(clock.now)
-    data["host"]["disk"]["/"]["used_pct"] = 85
-    data["host"]["reboot_required"] = True
-    data["host"]["reboot_pkgs"] = ["linux-image-6.17"]
-    data["backups"]["mysql"]["stale"] = True
-    data["certs"][0].update(warn=True, days_left=12)
-    data["containers"][0]["oom_killed"] = True
-    write(bot, data)
-    tick(bot)
+    collect(bot, clock)
+
+    def broken():
+        data = status(clock.now + timedelta(minutes=1))
+        data["host"]["disk"]["/"]["used_pct"] = 85
+        data["host"]["reboot_required"] = True
+        data["host"]["reboot_pkgs"] = ["linux-image-6.17"]
+        data["backups"]["mysql"]["stale"] = True
+        data["certs"][0].update(warn=True, days_left=12)
+        data["containers"][0]["oom_killed"] = True
+        return data
+
+    collect(bot, clock, broken())
+    collect(bot, clock, broken())
     (alert,) = alerts(tg)
     for expected in ("디스크 / — 85% 사용", "재부팅 필요 — linux-image-6.17", "백업 mysql — 마지막 성공",
                      "인증서 gotgot.hgu.app — 12일 남음", "ollama — 메모리 부족으로 종료됨(OOM)"):
         assert expected in alert, expected
 
-    data["host"]["disk"]["/"]["used_pct"] = 84
-    write(bot, data)
-    tick(bot)
+    for _ in range(2):
+        data = broken()
+        data["host"]["disk"]["/"]["used_pct"] = 84
+        collect(bot, clock, data)
     assert alerts(tg)[-1].count("회복") == 1 and "회복</b>: 디스크 /" in alerts(tg)[-1]
 
 
 def test_collection_stopped_freezes_checks_and_alerts_once(tmp_path):
     bot, tg, clock = setup(tmp_path)
-    write(bot, status(clock.now, containers__1__state="exited"))
-    tick(bot)
+    collect(bot, clock, containers__1__state="exited")
+    collect(bot, clock, containers__1__state="exited")
     assert len(alerts(tg)) == 1
 
+    clock.now += timedelta(minutes=10)
     old = status(clock.now)  # says study recovered, but the data is old
-    old["generated_at"] = "2026-12-09T09:00:00Z"
+    old["generated_at"] = "2026-12-09T09:05:00Z"
     write(bot, old)
     tick(bot)
     tick(bot)
-    assert len(alerts(tg)) == 2
-    assert "상태 수집 — 멈춤 · 마지막 수집 10분 전" in alerts(tg)[-1]
+    assert len(alerts(tg)) == 2  # the collector problem is not debounced: nothing new to wait for
+    assert "상태 수집 — 멈춤 · 마지막 수집 17분 전" in alerts(tg)[-1]
     assert "회복" not in alerts(tg)[-1]
 
-    write(bot, status(clock.now))
-    tick(bot)
+    collect(bot, clock)
+    assert len(alerts(tg)) == 2
+    collect(bot, clock)
     last = alerts(tg)[-1]
     assert "회복</b>: 상태 수집" in last and "회복</b>: study.hgu.app" in last
 
 
+def test_half_confirmed_problem_survives_a_collection_stop(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    collect(bot, clock)
+    collect(bot, clock, containers__1__state="exited")  # seen once
+    clock.now += timedelta(minutes=4)
+    tick(bot)  # collection stopped
+    assert "상태 수집" in alerts(tg)[-1]
+    collect(bot, clock, containers__1__state="exited")  # the next collection agrees
+    assert "이상</b>: study.hgu.app" in alerts(tg)[-1]
+
+
 def test_file_disappearing_after_it_was_seen(tmp_path):
     bot, tg, clock = setup(tmp_path)
-    write(bot, status(clock.now))
-    tick(bot)
+    collect(bot, clock)
     os.remove(bot.s.status_path)
     tick(bot)
     assert "상태 파일이 사라졌어요" in alerts(tg)[-1]
@@ -261,21 +311,20 @@ def test_unknown_schema_is_a_collector_problem(tmp_path):
 def test_two_instances_alert_once(tmp_path):
     a, tg_a, clock = setup(tmp_path)
     b = InboxBot(a.s, DB(a.db.path), FakeTelegram(), None, None, clock=clock)
-    write(a, status(clock.now))
-    tick(a)
-    write(a, status(clock.now, containers__1__state="exited"))
-    tick(a)
+    collect(a, clock)
+    collect(a, clock, containers__1__state="exited")
+    tick(b)
+    collect(a, clock, containers__1__state="exited")
     tick(b)
     assert len(alerts(tg_a)) + len(alerts(b.tg)) == 1
 
 
 def test_failed_send_is_retried(tmp_path):
     bot, tg, clock = setup(tmp_path)
-    write(bot, status(clock.now))
-    tick(bot)
-    write(bot, status(clock.now, containers__1__state="exited"))
+    collect(bot, clock)
+    collect(bot, clock, containers__1__state="exited")
     tg.fail_send = True
-    tick(bot)
+    collect(bot, clock, containers__1__state="exited")
     tg.fail_send = False
     tick(bot)
     assert len(alerts(tg)) == 1
@@ -301,6 +350,10 @@ def test_hub_containers_get_friendly_names(tmp_path):
     assert "🔴 Hub 화면 (hgu.app, www.hgu.app) (exited)" in text
     assert "hub-backend-app" not in text and "hub-frontend-app" not in text
     assert "study.hgu.app" in text  # others unchanged
+    tick(bot)
+    clock.now += timedelta(minutes=1)
+    data["generated_at"] = status(clock.now)["generated_at"]
+    write(bot, data)
     tick(bot)
     assert "Hub 화면 (hgu.app, www.hgu.app) — exited 상태" in alerts(bot.tg)[-1]
 
