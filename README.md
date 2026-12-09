@@ -74,7 +74,7 @@ F1의 root 타이머가 1분마다 `/app/data/status.json`(schema 1)을 원자�
   - 시각은 UTC로 들어오고 화면에는 `TIMEZONE`(기본 Asia/Seoul)으로 바꿔 표시해요.
   - 값이 `null`인 항목은 "모름"으로 보여주고, 이상으로 치지 않아요.
   - 컨테이너에 `app` 필드가 있으면 컨테이너 이름 대신 그걸 보여줘요.
-  - `hub-backend-app`은 "Hub 서버", `hub-frontend-app`은 "Hub 화면"으로 보여줘요. 컨테이너에 `domain`(또는 도메인 모양의 `app`) 값이 있으면 괄호로 붙여요. 이름표는 `server_status.DISPLAY_NAMES`에 있어요.
+  - `hub-backend-app`은 "Hub 서버", `hub-frontend-app`은 "Hub 화면"으로 보여줘요. 컨테이너의 `app` 값(도메인, 여러 개면 `hgu.app, www.hgu.app`)을 괄호로 붙여요. 이름표는 `server_status.DISPLAY_NAMES`에 있어요.
   - 자동 업데이트는 `unattended_upgrades.last_check`(확인)와 `last_installed`(마지막 설치)를 보여줘요. 두 값이 없는 옛 형식이면 `last_run`을 보여줘요.
 - **이상 기준:**
   - 컨테이너가 running이 아님 / OOM으로 종료됨 / 재시작 횟수가 늘어남 (늘어난 뒤 10분 동안)

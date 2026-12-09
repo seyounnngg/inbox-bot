@@ -137,16 +137,22 @@ def _pick_containers(raw: List[Any]) -> Dict[str, Dict[str, Any]]:
     return best
 
 
-def _is_domain(x: Any) -> bool:
-    return isinstance(x, str) and "." in x and " " not in x
+def _domains(app: Any) -> Optional[str]:
+    """The Hub "app" field holds the app's domain(s): "study.hgu.app" or "hgu.app, www.hgu.app"."""
+    if not isinstance(app, str):
+        return None
+    parts = [p.strip() for p in app.split(",") if p.strip()]
+    if not parts or not all("." in p and " " not in p for p in parts):
+        return None
+    return ", ".join(parts)
 
 
 def display_name(key: str, c: Dict[str, Any]) -> str:
-    """'Hub 서버 (hub.example.app)' for known containers; otherwise the key (app or name) as before."""
+    """'Hub 화면 (hgu.app, www.hgu.app)' for known containers; otherwise the key (app or name) as before."""
     name = DISPLAY_NAMES.get(key) or DISPLAY_NAMES.get(str(c.get("name") or ""))
     if not name:
         return key
-    domain = next((d for d in (c.get("domain"), c.get("app")) if _is_domain(d)), None)
+    domain = _domains(c.get("app"))
     return f"{name} ({domain})" if domain else name
 
 

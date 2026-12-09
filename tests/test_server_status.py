@@ -292,17 +292,25 @@ def test_hub_containers_get_friendly_names(tmp_path):
     bot, _, clock = setup(tmp_path)
     data = status(clock.now)
     data["containers"] += [
-        {"name": "hub-backend-app", "state": "running", "domain": "api.hub.example.app"},
-        {"name": "hub-frontend-app", "state": "exited"},
+        {"name": "hub-backend-app", "app": "api.hgu.app", "state": "running"},
+        {"name": "hub-frontend-app", "app": "hgu.app, www.hgu.app", "state": "exited"},
     ]
     write(bot, data)
     text = bot.server_summary()
-    assert "🟢 Hub 서버 (api.hub.example.app)" in text
-    assert "🔴 Hub 화면 (exited)" in text
+    assert "🟢 Hub 서버 (api.hgu.app)" in text
+    assert "🔴 Hub 화면 (hgu.app, www.hgu.app) (exited)" in text
     assert "hub-backend-app" not in text and "hub-frontend-app" not in text
     assert "study.hgu.app" in text  # others unchanged
     tick(bot)
-    assert "Hub 화면 — exited 상태" in alerts(bot.tg)[-1]
+    assert "Hub 화면 (hgu.app, www.hgu.app) — exited 상태" in alerts(bot.tg)[-1]
+
+
+def test_hub_container_without_app_has_no_brackets(tmp_path):
+    bot, _, clock = setup(tmp_path)
+    data = status(clock.now)
+    data["containers"].append({"name": "hub-backend-app", "state": "running"})
+    write(bot, data)
+    assert "🟢 Hub 서버\n" in bot.server_summary()
 
 
 def test_unattended_upgrades_last_installed(tmp_path):
