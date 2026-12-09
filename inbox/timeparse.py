@@ -27,6 +27,42 @@ _HINT_RE = re.compile(
 )
 
 
+# Korean number words, as speech-to-text writes them ("오후 세 시", "삼십 분 뒤").
+# Only rewritten when a time unit follows, so ordinary words ("한시적", "이분이") stay.
+_NATIVE = [("열\\s*두", 12), ("열\\s*한", 11), ("열", 10), ("아홉", 9), ("여덟", 8), ("일곱", 7),
+           ("여섯", 6), ("다섯", 5), ("네", 4), ("세", 3), ("두", 2), ("한", 1)]
+_NATIVE_RE = re.compile(
+    r"(?<![가-힣])(" + "|".join(p for p, _ in _NATIVE) + r")\s*(?=시(?:간|에|반|까지|쯤|\s|$|[.,!?]|\d))"
+)
+_SINO_DIGIT = {"일": 1, "이": 2, "삼": 3, "사": 4, "오": 5, "육": 6, "칠": 7, "팔": 8, "구": 9}
+_SINO = r"(?:[이삼사오육칠팔구]?십[일이삼사오육칠팔구]?|[일이삼사오육칠팔구])"
+_SINO_MINUTE_RE = re.compile(rf"(?<![가-힣])({_SINO})\s*(?=분(?:\s*(?:뒤|후|에)|\s|$))")
+_SINO_REL_RE = re.compile(rf"(?<![가-힣])({_SINO})\s*(?=(?:일|주)\s*(?:뒤|후))")
+_SINO_DATE_RE = re.compile(rf"(?<![가-힣])({_SINO})\s*월\s*({_SINO})\s*일")
+
+
+def _sino_value(word: str) -> int:
+    if "십" not in word:
+        return _SINO_DIGIT[word]
+    tens, _, ones = word.partition("십")
+    return (_SINO_DIGIT[tens] if tens else 1) * 10 + (_SINO_DIGIT[ones] if ones else 0)
+
+
+def normalize_numbers(text: str) -> str:
+    def native(m: "re.Match[str]") -> str:
+        word = re.sub(r"\s", "", m.group(1))
+        for pattern, value in _NATIVE:
+            if re.fullmatch(pattern, word):
+                return str(value)
+        return m.group(1)
+
+    text = _NATIVE_RE.sub(native, text)
+    text = _SINO_DATE_RE.sub(lambda m: f"{_sino_value(m.group(1))}월 {_sino_value(m.group(2))}일", text)
+    text = _SINO_MINUTE_RE.sub(lambda m: str(_sino_value(m.group(1))), text)
+    text = _SINO_REL_RE.sub(lambda m: str(_sino_value(m.group(1))), text)
+    return text
+
+
 @dataclass
 class Parsed:
     due: datetime  # timezone-aware, local time
@@ -50,13 +86,14 @@ class _Work:
 
 def has_hint(text: str) -> bool:
     """True when the text looks like it mentions a time (used to decide on an LLM retry)."""
-    return not _PAST_RE.search(text) and bool(_HINT_RE.search(text))
+    return not _PAST_RE.search(text) and bool(_HINT_RE.search(normalize_numbers(text)))
 
 
 def parse(text: str, now: datetime, default_time: time = time(9, 0)) -> Optional[Parsed]:
     """Return a reminder if the text names a future time, else None (→ memo)."""
     if _PAST_RE.search(text):
         return None
+    text = normalize_numbers(text)
     w = _Work(text)
 
     recur = _take_recurrence(w)

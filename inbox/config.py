@@ -38,6 +38,8 @@ class Settings:
     web_user: str
     web_password: str
     api_token: str
+    whisper_url: str = ""
+    whisper_prompt: str = ""
 
     @property
     def llm_enabled(self) -> bool:
@@ -46,6 +48,10 @@ class Settings:
     @property
     def db_path(self) -> str:
         return os.path.join(self.data_dir, "inbox.db")
+
+    @property
+    def status_path(self) -> str:
+        return os.path.join(self.data_dir, "status.json")  # written by F1's root timer
 
 
 def load_settings() -> Settings:
@@ -64,4 +70,6 @@ def load_settings() -> Settings:
         web_user=env("WEB_USER", "admin"),
         web_password=env("WEB_PASSWORD", ""),
         api_token=env("API_TOKEN", "").strip(),
+        whisper_url=env("WHISPER_URL", "").strip().rstrip("/"),
+        whisper_prompt=env("WHISPER_PROMPT", "").strip(),
     )

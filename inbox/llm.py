@@ -13,11 +13,11 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 class LLM:
     """Ollama /api/chat client. One request at a time: the F1 runs the model on a small box."""
 
-    def __init__(self, url: str, model: str, client: httpx.AsyncClient) -> None:
+    def __init__(self, url: str, model: str, client: httpx.AsyncClient, lock: Optional[asyncio.Lock] = None) -> None:
         self.url = url
         self.model = model
         self._client = client
-        self._lock = asyncio.Lock()
+        self._lock = lock or asyncio.Lock()  # shared with Whisper: same CPU, one job at a time
 
     async def _chat(self, messages: List[Dict[str, str]], fmt: Optional[Dict[str, Any]], timeout: float) -> str:
         payload: Dict[str, Any] = {

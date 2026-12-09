@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from datetime import datetime, time, timedelta, timezone
@@ -9,13 +10,14 @@ from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
-from . import links, timeparse
+from . import links, server_status, timeparse
 from .config import Settings
 from .db import DB, Row, from_iso
 from .fmt import fmt_due, recur_label
 from .llm import LLM
 from .telegram import Buttons, Telegram, TelegramError
 from .timeparse import RECUR_RE, WEEKDAYS, Parsed
+from .whisper import NoSpeech, Whisper, WhisperUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -30,12 +32,18 @@ STUCK_SENDING = timedelta(minutes=2)     # claimed reminder never finished → s
 POLL_WAIT_SECONDS = 25
 LINK_SCAN_SECONDS = 15
 
+SERVER_STATE_KEY = "server_state"
+VOICE_MAX_BYTES = 20 * 1024 * 1024        # Bot API download limit (Whisper accepts 25 MB)
+VOICE_MAX_SECONDS = 600                   # Whisper limit: 10 minutes
+VOICE_FAILED = "🎤 음성 인식을 못 했어요. 글로 보내 주세요."
+
 HELP = (
     "<b>📥 인박스</b>\n"
     "그냥 보내면 알아서 분류해요.\n"
     "• <code>내일 3시 치과</code> → 리마인더\n"
     "• <code>매주 월요일 8시 분리수거</code> → 반복 알림\n"
     "• 링크 → 저장 + 요약\n"
+    "• 음성 메시지 → 받아써서 위와 같이\n"
     "• 그 외 → 메모\n\n"
     "/today 오늘 남은 일정\n"
     "/list 예정된 알림\n"
@@ -43,7 +51,8 @@ HELP = (
     "/links 안 읽은 링크\n"
     "/s 검색어 — 검색\n"
     "/r 내용 — 리마인더로 저장\n"
-    "/m 내용 — 메모로 저장"
+    "/m 내용 — 메모로 저장\n"
+    "/server 서버 상태"
 )
 
 REMINDER_SCHEMA = {
@@ -72,6 +81,7 @@ class InboxBot:
         llm: Optional[LLM],
         client: Optional[httpx.AsyncClient],
         clock: Optional[Callable[[], datetime]] = None,
+        whisper: Optional[Whisper] = None,
     ) -> None:
         self.s = settings
         self.db = db
@@ -79,6 +89,7 @@ class InboxBot:
         self.llm = llm
         self.client = client
         self._clock = clock
+        self.whisper = whisper
         # Lease identity. During a Hub redeploy two containers share the DB for ~15 s;
         # only the lease holder polls Telegram, sends reminders and summarises links.
         self.instance_id = uuid.uuid4().hex
@@ -198,9 +209,12 @@ class InboxBot:
             return
         if chat_id != self.chat:
             return  # strangers are ignored silently
+        if msg.get("voice"):
+            await self.on_voice(msg["voice"])
+            return
         text = (msg.get("text") or msg.get("caption") or "").strip()
         if not text:
-            await self._send("지금은 텍스트와 링크만 받을 수 있어요.")
+            await self._send("지금은 글, 링크, 음성 메시지만 받을 수 있어요.")
             return
         if text.startswith("/"):
             await self.on_command(text)
@@ -209,11 +223,42 @@ class InboxBot:
 
     # ----------------------------------------------------------- capture
 
-    async def capture(self, text: str, force: Optional[str] = None) -> str:
-        """Save a message as link / reminder / memo. Returns a one-line plain-text receipt."""
+    async def on_voice(self, voice: Dict[str, Any]) -> None:
+        """Telegram voice (ogg/opus) → Whisper → the normal capture flow, one CPU job at a time."""
+        if self.whisper is None or self.tg is None:
+            await self._send("🎤 음성 인식이 설정되지 않았어요. 글로 보내 주세요.")
+            return
+        if (voice.get("duration") or 0) > VOICE_MAX_SECONDS or (voice.get("file_size") or 0) > VOICE_MAX_BYTES:
+            await self._send("🎤 음성이 너무 길어요 (최대 10분). 나눠서 보내거나 글로 보내 주세요.")
+            return
+        try:
+            await self.tg.typing(self.chat)  # type: ignore[arg-type]
+        except Exception:
+            pass
+        try:
+            audio = await self.tg.download_file(voice["file_id"], VOICE_MAX_BYTES)
+        except Exception as e:
+            log.warning("voice download failed: %s", type(e).__name__)  # never the URL: it holds the token
+            await self._send(VOICE_FAILED)
+            return
+        try:
+            text = await self.whisper.transcribe(audio)
+        except NoSpeech:
+            await self._send("🎤 인식된 말이 없어요. 다시 보내거나 글로 보내 주세요.")
+            return
+        except WhisperUnavailable as e:
+            log.warning("whisper failed: %s", e)
+            await self._send(VOICE_FAILED)
+            return
+        await self.capture(text, transcript=text)
+
+    async def capture(self, text: str, force: Optional[str] = None, transcript: Optional[str] = None) -> str:
+        """Save a message as link / reminder / memo. Returns a one-line plain-text receipt.
+        `transcript` (voice input) is echoed in the confirmation so a mishearing is visible."""
+        heard = f"\n🎤 받아쓴 내용: {escape(transcript)}" if transcript else ""
         urls = links.find_urls(text) if force is None else []
         if urls:
-            return await self._capture_links(text, urls)
+            return await self._capture_links(text, urls, heard)
 
         parsed: Optional[Parsed] = None
         if force != "memo":
@@ -233,30 +278,30 @@ class InboxBot:
             label = recur_label(parsed.recur)
             head = f"⏰ {when}" + (f" · 🔁 {label}" if label else "")
             await self._send(
-                f"{escape(head)}\n{escape(parsed.body)}",
+                f"{escape(head)}\n{escape(parsed.body)}{heard}",
                 [[("취소", f"del:{item_id}"), ("메모로 바꾸기", f"tomemo:{item_id}")]],
             )
             return f"{head} · {parsed.body}"
 
         if force == "reminder":
             msg = "시간을 못 알아들었어요. 예: /r 내일 15:00 치과"
-            await self._send(escape(msg))
+            await self._send(escape(msg) + heard)
             return msg
 
         item_id = self.db.add_memo(text)
         note = ""
         if not self.llm and timeparse.has_hint(text):
             note = "\n<i>알림이 필요하면 /r 내일 15:00 치과 처럼 보내 주세요.</i>"
-        await self._send(f"📝 메모 #{item_id}{note}", [[("취소", f"del:{item_id}")]])
+        await self._send(f"📝 메모 #{item_id}{heard}{note}", [[("취소", f"del:{item_id}")]])
         return f"📝 메모 #{item_id}"
 
-    async def _capture_links(self, text: str, urls: List[str]) -> str:
+    async def _capture_links(self, text: str, urls: List[str], heard: str = "") -> str:
         note = links.URL_RE.sub("", text).strip()
         receipts = []
         for url in urls[:5]:
             item_id = self.db.add_link(url, note, raw=text)
             pending = "\n<i>요약 중…</i>" if self.llm else ""
-            msg = await self._send(f"🔗 저장 #{item_id}\n{escape(url)}{pending}", [[("삭제", f"del:{item_id}")]])
+            msg = await self._send(f"🔗 저장 #{item_id}\n{escape(url)}{heard}{pending}", [[("삭제", f"del:{item_id}")]])
             if msg:
                 self.db.set_link_message(item_id, msg["message_id"])
             receipts.append(f"🔗 링크 #{item_id}")
@@ -321,6 +366,8 @@ class InboxBot:
             await (self.capture(arg, force="reminder") if arg else self._send("예: /r 내일 15:00 치과"))
         elif cmd == "/m":
             await (self.capture(arg, force="memo") if arg else self._send("예: /m 우유 사기"))
+        elif cmd == "/server":
+            await self._send(self.server_summary())
         elif cmd in ("/del", "/read"):
             await self._set_status_command(cmd, arg)
         else:
@@ -450,6 +497,7 @@ class InboxBot:
                     self.db.recover_stuck_reminders(datetime.now(timezone.utc) - STUCK_SENDING)
                     await self.fire_due()
                     await self.maybe_briefing()
+                    await self.check_server()
                 except Exception:
                     log.exception("reminder tick failed")
             await asyncio.sleep(TICK_SECONDS)
@@ -493,6 +541,61 @@ class InboxBot:
         d = now.date()
         if not await self._send(self.day_summary(f"☀️ {d.month}/{d.day}({WEEKDAYS[d.weekday()]}) 브리핑")):
             self.db.kv_set("briefing_date", previous)  # retry next tick
+
+    # ------------------------------------------------------------ server
+
+    def _server_state(self) -> Dict[str, Any]:
+        try:
+            state = json.loads(self.db.kv_get(SERVER_STATE_KEY) or "{}")
+        except ValueError:
+            state = {}
+        return state if isinstance(state, dict) else {}
+
+    def server_summary(self) -> str:
+        now = self.now()
+        status = server_status.load(self.s.status_path, now)
+        problems: Dict[str, server_status.Problem] = {}
+        if status.exists and not status.error:
+            memory = self._server_state().get("containers") or {}
+            problems, _ = server_status.evaluate(status, memory, now)
+        return server_status.summary_text(status, problems, now, self.s.tz)
+
+    async def check_server(self) -> None:
+        """Alert on ok→problem and problem→ok transitions only (state kept in the DB)."""
+        if self.chat is None:
+            return
+        now = self.now()
+        raw = self.db.kv_get(SERVER_STATE_KEY)
+        state = self._server_state()
+        seen = bool(state.get("seen"))
+        prev: Dict[str, str] = dict(state.get("problems") or {})
+        memory: Dict[str, Any] = dict(state.get("containers") or {})
+
+        status = server_status.load(self.s.status_path, now)
+        if not status.exists and not seen:
+            return  # collector not set up yet: not an outage
+        if status.exists and status.transient and not status.stale:
+            return  # unreadable but recent (e.g. caught mid-write): look again next tick
+
+        if not status.exists or status.stale or status.error:
+            # Collection stopped: freeze what we knew, add the collector problem.
+            current = {k: server_status.Problem(k, label, "") for k, label in prev.items()}
+            c = server_status.collector_problem(status)
+            current[c.key] = c
+        else:
+            current, memory = server_status.evaluate(status, memory, now)
+
+        broken = [p for k, p in current.items() if k not in prev]
+        recovered = [label for k, label in prev.items() if k not in current]
+        new_state = {"seen": True, "problems": {k: p.label for k, p in current.items()}, "containers": memory}
+        new_raw = json.dumps(new_state, ensure_ascii=False, sort_keys=True)
+        if new_raw == (raw or ""):
+            return
+        if not self.db.kv_cas(SERVER_STATE_KEY, raw, new_raw):
+            return  # another instance updated it first
+        text = server_status.alert_text(broken, recovered)
+        if text and not await self._send(text):
+            self.db.kv_cas(SERVER_STATE_KEY, new_raw, raw or "{}")  # retry next tick
 
     # ------------------------------------------------------------- links
 

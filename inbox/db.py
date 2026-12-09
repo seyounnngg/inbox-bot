@@ -176,6 +176,19 @@ class DB:
             )
             return row["value"] if row is not None else ""
 
+    def kv_cas(self, key: str, expected: Optional[str], value: str) -> bool:
+        """Set key to value only if it still holds `expected` (None = absent)."""
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+            if (row["value"] if row else None) != expected:
+                return False
+            c.execute(
+                "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+            return True
+
     def kv_set(self, key: str, value: str) -> None:
         with self._conn() as c:
             c.execute("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))

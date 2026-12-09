@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 from secrets import compare_digest
 from typing import AsyncIterator, Optional
@@ -17,6 +18,7 @@ from .config import load_dotenv, load_settings
 from .db import DB
 from .llm import LLM
 from .telegram import Telegram
+from .whisper import Whisper
 
 log = logging.getLogger("inbox")
 
@@ -39,8 +41,10 @@ def create_app() -> FastAPI:
         client = httpx.AsyncClient()
         db = DB(settings.db_path)
         tg = Telegram(settings.bot_token, client) if settings.bot_token else None
-        llm = LLM(settings.ollama_url, settings.ollama_model, client) if settings.llm_enabled else None
-        bot = InboxBot(settings, db, tg, llm, client)
+        cpu = asyncio.Lock()  # Ollama and Whisper share F1's CPU: run one job at a time
+        llm = LLM(settings.ollama_url, settings.ollama_model, client, lock=cpu) if settings.llm_enabled else None
+        whisper = Whisper(settings.whisper_url, client, lock=cpu, prompt=settings.whisper_prompt) if settings.whisper_url else None
+        bot = InboxBot(settings, db, tg, llm, client, whisper=whisper)
         app.state.bot = bot
 
         tasks = bot.start() if tg else []
@@ -51,8 +55,9 @@ def create_app() -> FastAPI:
         if settings.api_token and not api_enabled:
             log.warning("API_TOKEN 이 %d자보다 짧아 /api/capture 를 껐습니다 (openssl rand -hex 32)", MIN_API_TOKEN_LENGTH)
         log.info(
-            "inbox started (instance=%s, tz=%s, llm=%s, api=%s, db=%s)",
-            bot.instance_id[:8], settings.tz.key, "on" if llm else "off", "on" if api_enabled else "off", settings.db_path,
+            "inbox started (instance=%s, tz=%s, llm=%s, whisper=%s, api=%s, db=%s)",
+            bot.instance_id[:8], settings.tz.key, "on" if llm else "off", "on" if whisper else "off",
+            "on" if api_enabled else "off", settings.db_path,
         )
         try:
             yield
@@ -74,6 +79,8 @@ def create_app() -> FastAPI:
                 "bot": bot.tg is not None,
                 "chat_configured": settings.allowed_chat_id is not None,
                 "llm": bot.llm is not None,
+                "whisper": bot.whisper is not None,
+                "status_file": os.path.exists(settings.status_path),
                 "leader": bot.is_leader,
                 "instance": bot.instance_id[:8],
                 "last_poll_ok": bot.last_poll_ok.isoformat() if bot.last_poll_ok else None,

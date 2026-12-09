@@ -1,0 +1,288 @@
+"""/server and state-change alerts against F1's status.json (schema 1)."""
+import asyncio
+import copy
+import json
+import os
+from datetime import datetime, timedelta, timezone
+
+from inbox.bot import InboxBot
+from inbox.db import DB
+
+from test_bot import KST, FakeTelegram, make_bot
+
+NOW = datetime(2026, 12, 9, 18, 10, 30, tzinfo=KST)  # = 09:10:30Z
+
+SPEC = {
+    "schema": 1,
+    "generated_at": "2026-12-09T09:10:00Z",
+    "host": {"uptime_s": 8520, "load": [0.12, 0.30, 0.31], "cpus": 12,
+             "mem": {"total_mb": 19270, "available_mb": 16400, "swap_used_mb": 0},
+             "disk": {"/": {"used_pct": 9, "avail_gb": 408}},
+             "reboot_required": False, "reboot_pkgs": []},
+    "containers": [
+        {"name": "ollama", "state": "running", "health": None, "restart_count": 0,
+         "oom_killed": False, "started_at": "2026-12-09T08:35:30Z", "image": "sha256:1cabd20e…"},
+        {"name": "web-1795602720796", "app": "study.hgu.app", "state": "running", "restart_count": 0},
+    ],
+    "backups": {"mysql": {"last_ok": "2026-12-08T18:30:02Z", "stale": False},
+                "npm": {"last_ok": "2026-12-08T18:45:01Z", "stale": False},
+                "study": {"last_ok": "2026-12-08T18:45:03Z", "stale": False}},
+    "certs": [{"name": "npm-56", "domains": ["gotgot.hgu.app"], "not_after": "2027-03-08T00:00:00Z",
+               "days_left": 89, "warn": False}],
+    "unattended_upgrades": {"last_run": "2026-12-09T05:50:16Z", "result": "success"},
+    "errors": [],
+}
+
+
+def status(clock_now, **changes):
+    data = copy.deepcopy(SPEC)
+    data["generated_at"] = (clock_now - timedelta(seconds=30)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for path, value in changes.items():  # "host.disk./.used_pct" style keys use "__" as separator
+        keys = path.split("__")
+        target = data
+        for k in keys[:-1]:
+            target = target[int(k)] if isinstance(target, list) else target[k]
+        last = keys[-1]
+        if isinstance(target, list):
+            target[int(last)] = value
+        else:
+            target[last] = value
+    return data
+
+
+def write(bot, data, raw=None):
+    path = bot.s.status_path
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(raw if raw is not None else json.dumps(data))
+    os.replace(tmp, path)
+
+
+def alerts(tg):
+    return [t for _, t, _ in tg.sent if "서버 알림" in t]
+
+
+def tick(bot):
+    asyncio.run(bot.check_server())
+
+
+def setup(tmp_path):
+    bot, tg, clock = make_bot(tmp_path, now=NOW)
+    return bot, tg, clock
+
+
+# ---------------------------------------------------------------- /server
+
+
+def test_summary_of_spec_example(tmp_path):
+    bot, _, clock = setup(tmp_path)
+    write(bot, SPEC)
+    text = bot.server_summary()
+    assert "12/09 18:10 수집 (30초 전)" in text  # UTC → Asia/Seoul
+    assert "✅ 이상 없음" in text
+    assert "study.hgu.app" in text and "web-1795602720796" not in text  # app name instead of container name
+    assert "가동 2시간 22분 · 부하 0.12 / 0.30 / 0.31 (12코어)" in text
+    assert "메모리 여유 16.0 / 18.8GB · 스왑 0MB" in text
+    assert "디스크 / 9% 사용 · 여유 408GB" in text
+    assert "재부팅 필요: 아니요" in text
+    assert "컨테이너</b> 2/2 실행 중" in text
+    assert "mysql 12/09 03:30" in text  # 18:30Z → 03:30 KST next day
+    assert "gotgot.hgu.app 89일" in text
+    assert "자동 업데이트</b> 12/09 14:50 · success" in text
+
+
+def test_nulls_are_shown_as_unknown(tmp_path):
+    bot, _, clock = setup(tmp_path)
+    data = status(clock.now)
+    data["host"]["mem"] = None
+    data["host"]["disk"]["/"]["used_pct"] = None
+    data["host"]["reboot_required"] = None
+    data["containers"][0]["state"] = None
+    data["backups"]["npm"]["last_ok"] = None
+    data["errors"] = ["mem: permission denied"]
+    write(bot, data)
+    text = bot.server_summary()
+    assert "메모리 여유 모름" in text
+    assert "디스크 / 모름 사용" in text
+    assert "재부팅 필요: 모름" in text
+    assert "ollama (모름)" in text
+    assert "npm 모름" in text
+    assert "수집 오류 1개: mem: permission denied" in text
+    assert "✅ 이상 없음" in text  # unknown is not a problem
+    tick(bot)
+    assert alerts(bot.tg) == []
+
+
+def test_missing_file(tmp_path):
+    bot, tg, _ = setup(tmp_path)
+    assert "상태 수집이 아직 설정되지 않았어요" in bot.server_summary()
+    tick(bot)
+    assert alerts(tg) == []
+
+
+def test_stale_file_is_flagged(tmp_path):
+    bot, _, clock = setup(tmp_path)
+    data = status(clock.now)
+    data["generated_at"] = "2026-12-09T09:05:00Z"  # 5.5 min old
+    write(bot, data)
+    assert "상태 수집 멈춤" in bot.server_summary()
+
+
+# ----------------------------------------------------------------- alerts
+
+
+def test_alert_once_on_failure_and_once_on_recovery(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    write(bot, status(clock.now))
+    tick(bot)
+    assert alerts(tg) == []
+
+    write(bot, status(clock.now, containers__1__state="exited"))
+    tick(bot)
+    tick(bot)  # same problem again: no repeat
+    (alert,) = alerts(tg)
+    assert "이상</b>: study.hgu.app — exited 상태" in alert
+
+    write(bot, status(clock.now))
+    tick(bot)
+    assert len(alerts(tg)) == 2 and "회복</b>: study.hgu.app" in alerts(tg)[-1]
+
+
+def test_restart_count_increase_is_a_problem_until_quiet(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    write(bot, status(clock.now))
+    tick(bot)
+    write(bot, status(clock.now, containers__0__restart_count=2))
+    tick(bot)
+    (alert,) = alerts(tg)
+    assert "ollama — 재시작 횟수 증가 (2회)" in alert
+    tick(bot)
+    assert len(alerts(tg)) == 1
+
+    clock.now += timedelta(minutes=11)
+    write(bot, status(clock.now, containers__0__restart_count=2))
+    tick(bot)
+    assert "회복</b>: ollama" in alerts(tg)[-1]
+
+
+def test_redeploy_resets_restart_count_without_alert(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    write(bot, status(clock.now, containers__1__restart_count=3))
+    tick(bot)
+    write(bot, status(clock.now, containers__1__name="web-1796900000000", containers__1__restart_count=0))
+    tick(bot)
+    assert alerts(tg) == []
+
+
+def test_old_container_during_redeploy_overlap_is_ignored(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    data = status(clock.now)
+    data["containers"][1].update(started_at="2026-12-08T00:00:00Z", state="exited")
+    data["containers"].append({"name": "web-1796900000000", "app": "study.hgu.app", "state": "running",
+                               "restart_count": 0, "started_at": "2026-12-09T09:09:00Z"})
+    write(bot, data)
+    tick(bot)
+    assert alerts(tg) == []
+    assert "컨테이너</b> 2/2 실행 중" in bot.server_summary()
+
+
+def test_each_rule_from_the_spec(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    write(bot, status(clock.now))
+    tick(bot)
+    data = status(clock.now)
+    data["host"]["disk"]["/"]["used_pct"] = 85
+    data["host"]["reboot_required"] = True
+    data["host"]["reboot_pkgs"] = ["linux-image-6.17"]
+    data["backups"]["mysql"]["stale"] = True
+    data["certs"][0].update(warn=True, days_left=12)
+    data["containers"][0]["oom_killed"] = True
+    write(bot, data)
+    tick(bot)
+    (alert,) = alerts(tg)
+    for expected in ("디스크 / — 85% 사용", "재부팅 필요 — linux-image-6.17", "백업 mysql — 마지막 성공",
+                     "인증서 gotgot.hgu.app — 12일 남음", "ollama — 메모리 부족으로 종료됨(OOM)"):
+        assert expected in alert, expected
+
+    data["host"]["disk"]["/"]["used_pct"] = 84
+    write(bot, data)
+    tick(bot)
+    assert alerts(tg)[-1].count("회복") == 1 and "회복</b>: 디스크 /" in alerts(tg)[-1]
+
+
+def test_collection_stopped_freezes_checks_and_alerts_once(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    write(bot, status(clock.now, containers__1__state="exited"))
+    tick(bot)
+    assert len(alerts(tg)) == 1
+
+    old = status(clock.now)  # says study recovered, but the data is old
+    old["generated_at"] = "2026-12-09T09:00:00Z"
+    write(bot, old)
+    tick(bot)
+    tick(bot)
+    assert len(alerts(tg)) == 2
+    assert "상태 수집 — 멈춤 · 마지막 수집 10분 전" in alerts(tg)[-1]
+    assert "회복" not in alerts(tg)[-1]
+
+    write(bot, status(clock.now))
+    tick(bot)
+    last = alerts(tg)[-1]
+    assert "회복</b>: 상태 수집" in last and "회복</b>: study.hgu.app" in last
+
+
+def test_file_disappearing_after_it_was_seen(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    write(bot, status(clock.now))
+    tick(bot)
+    os.remove(bot.s.status_path)
+    tick(bot)
+    assert "상태 파일이 사라졌어요" in alerts(tg)[-1]
+
+
+def test_half_written_file_is_retried_not_alerted(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    write(bot, status(clock.now))
+    tick(bot)
+    write(bot, None, raw='{"schema": 1, "gener')
+    tick(bot)
+    assert alerts(tg) == []
+
+
+def test_unknown_schema_is_a_collector_problem(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    write(bot, status(clock.now))
+    tick(bot)
+    write(bot, status(clock.now, schema=2))
+    tick(bot)
+    assert "지원하지 않는 schema: 2" in alerts(tg)[-1]
+
+
+def test_two_instances_alert_once(tmp_path):
+    a, tg_a, clock = setup(tmp_path)
+    b = InboxBot(a.s, DB(a.db.path), FakeTelegram(), None, None, clock=clock)
+    write(a, status(clock.now))
+    tick(a)
+    write(a, status(clock.now, containers__1__state="exited"))
+    tick(a)
+    tick(b)
+    assert len(alerts(tg_a)) + len(alerts(b.tg)) == 1
+
+
+def test_failed_send_is_retried(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    write(bot, status(clock.now))
+    tick(bot)
+    write(bot, status(clock.now, containers__1__state="exited"))
+    tg.fail_send = True
+    tick(bot)
+    tg.fail_send = False
+    tick(bot)
+    assert len(alerts(tg)) == 1
+
+
+def test_server_command(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    write(bot, status(clock.now))
+    asyncio.run(bot.handle_update({"update_id": 1, "message": {"chat": {"id": 42}, "text": "/server"}}))
+    assert "서버 상태" in tg.sent[-1][1]

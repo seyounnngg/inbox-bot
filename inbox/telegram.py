@@ -24,6 +24,7 @@ class Telegram:
 
     def __init__(self, token: str, client: httpx.AsyncClient) -> None:
         self._base = f"https://api.telegram.org/bot{token}"
+        self._file_base = f"https://api.telegram.org/file/bot{token}"
         self._client = client
 
     async def call(self, method: str, params: Optional[Dict[str, Any]] = None, http_timeout: float = 20.0) -> Any:
@@ -72,6 +73,24 @@ class Telegram:
         except TelegramError as e:
             if "not modified" not in str(e):
                 raise
+
+    async def download_file(self, file_id: str, max_bytes: int) -> bytes:
+        """getFile + download. Errors carry no URL (it contains the token)."""
+        info = await self.call("getFile", {"file_id": file_id})
+        path = info.get("file_path")
+        if not path:
+            raise TelegramError("getFile returned no file_path")
+        if (info.get("file_size") or 0) > max_bytes:
+            raise TelegramError("file too large")
+        try:
+            resp = await self._client.get(f"{self._file_base}/{path}", timeout=60)
+        except httpx.HTTPError as e:
+            raise TelegramError(f"download failed: {type(e).__name__}") from None
+        if resp.status_code != 200:
+            raise TelegramError(f"download HTTP {resp.status_code}", resp.status_code)
+        if len(resp.content) > max_bytes:
+            raise TelegramError("file too large")
+        return resp.content
 
     async def answer_callback(self, callback_id: str, text: Optional[str] = None) -> None:
         await self.call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})

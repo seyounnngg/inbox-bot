@@ -18,8 +18,13 @@ class FakeTelegram:
         self.sent = []
         self.edits = []
         self._mid = 0
+        self.fail_send = False
+        self.files = {}  # file_id -> bytes (or an Exception to raise)
+        self.downloads = []
 
     async def send(self, chat_id, text, buttons=None):
+        if self.fail_send:
+            raise RuntimeError("telegram down")
         self._mid += 1
         self.sent.append((chat_id, text, buttons))
         return {"message_id": self._mid}
@@ -32,6 +37,13 @@ class FakeTelegram:
 
     async def typing(self, chat_id):
         pass
+
+    async def download_file(self, file_id, max_bytes):
+        self.downloads.append(file_id)
+        data = self.files[file_id]
+        if isinstance(data, Exception):
+            raise data
+        return data
 
 
 class Clock:

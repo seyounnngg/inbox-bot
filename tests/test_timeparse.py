@@ -99,3 +99,26 @@ def test_next_occurrence_clamps_month_end():
     assert next_occurrence("monthly:31", time(9), after) == at(2027, 2, 28, 9)
     assert next_occurrence("weekends", time(10), NOW) == at(2026, 12, 12, 10)
     assert next_occurrence("daily", time(10), NOW) == at(2026, 12, 10, 10)
+
+
+@pytest.mark.parametrize(
+    "text, due, body",
+    [
+        ("내일 오후 세 시에 치과", at(2026, 12, 10, 15), "치과"),  # Whisper writes numbers as words
+        ("삼십 분 뒤에 빨래", at(2026, 12, 9, 10, 30), "빨래"),
+        ("두 시간 반 후 회의", at(2026, 12, 9, 12, 30), "회의"),
+        ("열두 시 점심 약속", at(2026, 12, 9, 12), "점심 약속"),
+        ("십이월 이십오일 선물", at(2026, 12, 25, 9), "선물"),
+        ("삼 일 뒤 택배", at(2026, 12, 12, 9), "택배"),
+        ("모레 아침 일곱 시 반 기상", at(2026, 12, 11, 7, 30), "기상"),
+    ],
+)
+def test_korean_number_words(text, due, body):
+    p = parse(text, NOW)
+    assert p is not None, text
+    assert (p.due, p.recur, p.body) == (due, None, body)
+
+
+@pytest.mark.parametrize("text", ["한시적으로 할인", "이분이 오면 연락", "세 시간 동안 공부함", "네 알겠습니다"])
+def test_number_words_inside_normal_words_stay(text):
+    assert parse(text, NOW) is None
