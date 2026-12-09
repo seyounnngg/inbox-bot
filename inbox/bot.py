@@ -1,0 +1,565 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from datetime import datetime, time, timedelta, timezone
+from html import escape
+from typing import Any, Callable, Dict, List, Optional
+
+import httpx
+
+from . import links, timeparse
+from .config import Settings
+from .db import DB, Row, from_iso
+from .fmt import fmt_due, recur_label
+from .llm import LLM
+from .telegram import Buttons, Telegram, TelegramError
+from .timeparse import RECUR_RE, WEEKDAYS, Parsed
+
+log = logging.getLogger(__name__)
+
+TICK_SECONDS = 20
+LATE_AFTER = timedelta(minutes=5)
+BRIEFING_WINDOW = timedelta(hours=3)
+
+LEASE_NAME = "bot"
+LEASE_BEAT_SECONDS = 10
+LEASE_STALE = timedelta(seconds=60)      # a holder silent this long is presumed dead
+STUCK_SENDING = timedelta(minutes=2)     # claimed reminder never finished → sender died
+POLL_WAIT_SECONDS = 25
+LINK_SCAN_SECONDS = 15
+
+HELP = (
+    "<b>📥 인박스</b>\n"
+    "그냥 보내면 알아서 분류해요.\n"
+    "• <code>내일 3시 치과</code> → 리마인더\n"
+    "• <code>매주 월요일 8시 분리수거</code> → 반복 알림\n"
+    "• 링크 → 저장 + 요약\n"
+    "• 그 외 → 메모\n\n"
+    "/today 오늘 남은 일정\n"
+    "/list 예정된 알림\n"
+    "/memos 최근 메모\n"
+    "/links 안 읽은 링크\n"
+    "/s 검색어 — 검색\n"
+    "/r 내용 — 리마인더로 저장\n"
+    "/m 내용 — 메모로 저장"
+)
+
+REMINDER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "is_reminder": {"type": "boolean"},
+        "datetime": {"type": "string"},
+        "recurrence": {"type": "string"},
+        "text": {"type": "string"},
+    },
+    "required": ["is_reminder", "datetime", "recurrence", "text"],
+}
+
+SUMMARY_SYSTEM = (
+    "너는 웹페이지 요약기다. 주어진 글을 한국어로 3줄 이내로 요약한다. "
+    "각 줄은 '• '로 시작하고, 원문이 일본어나 영어여도 한국어로 쓴다. 요약 외의 말은 하지 않는다."
+)
+
+
+class InboxBot:
+    def __init__(
+        self,
+        settings: Settings,
+        db: DB,
+        tg: Optional[Telegram],
+        llm: Optional[LLM],
+        client: Optional[httpx.AsyncClient],
+        clock: Optional[Callable[[], datetime]] = None,
+    ) -> None:
+        self.s = settings
+        self.db = db
+        self.tg = tg
+        self.llm = llm
+        self.client = client
+        self._clock = clock
+        # Lease identity. During a Hub redeploy two containers share the DB for ~15 s;
+        # only the lease holder polls Telegram, sends reminders and summarises links.
+        self.instance_id = uuid.uuid4().hex
+        self.started_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        self.is_leader = False
+        self._wake_links: Optional[asyncio.Event] = None  # created in start(), inside the loop
+        self.last_poll_ok: Optional[datetime] = None
+
+    # ------------------------------------------------------------ basics
+
+    def now(self) -> datetime:
+        if self._clock:
+            return self._clock()
+        return datetime.now(self.s.tz).replace(microsecond=0)
+
+    def local(self, iso: str) -> datetime:
+        return from_iso(iso).astimezone(self.s.tz)
+
+    @property
+    def chat(self) -> Optional[int]:
+        return self.s.allowed_chat_id
+
+    async def _send(self, text: str, buttons: Buttons = None) -> Optional[Dict[str, Any]]:
+        if self.tg is None or self.chat is None:
+            return None
+        try:
+            return await self.tg.send(self.chat, text, buttons)
+        except Exception:
+            log.exception("sendMessage failed")
+            return None
+
+    def start(self) -> List["asyncio.Task[None]"]:
+        self._wake_links = asyncio.Event()
+        self.refresh_lease()
+        return [
+            asyncio.create_task(self._lease_loop()),
+            asyncio.create_task(self._poll_loop()),
+            asyncio.create_task(self._reminder_loop()),
+            asyncio.create_task(self._link_worker()),
+        ]
+
+    # ------------------------------------------------------------- lease
+
+    def refresh_lease(self, now: Optional[datetime] = None) -> bool:
+        now = now or datetime.now(timezone.utc)
+        leader = self.db.try_lease(LEASE_NAME, self.instance_id, self.started_at, now, LEASE_STALE)
+        if leader and not self.is_leader:
+            log.info("lease acquired (instance %s)", self.instance_id[:8])
+            recovered = self.db.recover_stuck_reminders(now - STUCK_SENDING)
+            if recovered:
+                log.info("recovered %d reminder(s) stuck in 'sending'", recovered)
+            self._wake()  # pick up links left at "요약 중…" by a previous process
+        elif self.is_leader and not leader:
+            log.info("lease lost to a newer instance; standing by")
+        self.is_leader = leader
+        return leader
+
+    async def _lease_loop(self) -> None:
+        while True:
+            await asyncio.sleep(LEASE_BEAT_SECONDS)
+            try:
+                self.refresh_lease()
+            except Exception:
+                log.exception("lease heartbeat failed")
+
+    def _wake(self) -> None:
+        if self._wake_links is not None:
+            self._wake_links.set()
+
+    # ----------------------------------------------------------- polling
+
+    async def _poll_loop(self) -> None:
+        assert self.tg is not None
+        backoff = 1
+        while True:
+            if not self.is_leader:
+                await asyncio.sleep(2)
+                continue
+            offset = int(self.db.kv_get("tg_offset") or 0)  # re-read: another instance may have advanced it
+            try:
+                updates = await self.tg.get_updates(offset, wait=POLL_WAIT_SECONDS)
+                self.last_poll_ok = datetime.now(timezone.utc)
+                backoff = 1
+            except TelegramError as e:
+                if e.code == 409:
+                    log.info("getUpdates conflict (another instance is polling)")
+                else:
+                    log.warning("getUpdates failed: %s", e)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+                continue
+            except Exception as e:
+                log.warning("getUpdates failed: %r", e)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+                continue
+            for update in updates:
+                if not self.is_leader:
+                    break  # leave the rest unconfirmed for the new holder
+                try:
+                    await self.handle_update(update)
+                except Exception:
+                    log.exception("update %s failed", update.get("update_id"))
+                self.db.kv_set_max("tg_offset", update["update_id"] + 1)
+
+    async def handle_update(self, update: Dict[str, Any]) -> None:
+        if "callback_query" in update:
+            await self.on_callback(update["callback_query"])
+            return
+        msg = update.get("message")
+        if not msg:
+            return
+        chat_id = msg["chat"]["id"]
+        if self.chat is None:
+            if self.tg:
+                await self.tg.send(chat_id, f"이 채팅의 ID는 <code>{chat_id}</code> 입니다.\nALLOWED_CHAT_ID 에 넣고 재배포하세요.")
+            return
+        if chat_id != self.chat:
+            return  # strangers are ignored silently
+        text = (msg.get("text") or msg.get("caption") or "").strip()
+        if not text:
+            await self._send("지금은 텍스트와 링크만 받을 수 있어요.")
+            return
+        if text.startswith("/"):
+            await self.on_command(text)
+        else:
+            await self.capture(text)
+
+    # ----------------------------------------------------------- capture
+
+    async def capture(self, text: str, force: Optional[str] = None) -> str:
+        """Save a message as link / reminder / memo. Returns a one-line plain-text receipt."""
+        urls = links.find_urls(text) if force is None else []
+        if urls:
+            return await self._capture_links(text, urls)
+
+        parsed: Optional[Parsed] = None
+        if force != "memo":
+            now = self.now()
+            parsed = timeparse.parse(text, now, self.s.default_time)
+            if parsed is None and self.llm and (force == "reminder" or timeparse.has_hint(text)):
+                if self.tg and self.chat is not None:
+                    try:
+                        await self.tg.typing(self.chat)
+                    except Exception:
+                        pass
+                parsed = await self._llm_parse(text, now)
+
+        if parsed:
+            item_id = self.db.add_reminder(parsed.body, parsed.due, parsed.recur, raw=text)
+            when = fmt_due(parsed.due, self.now())
+            label = recur_label(parsed.recur)
+            head = f"⏰ {when}" + (f" · 🔁 {label}" if label else "")
+            await self._send(
+                f"{escape(head)}\n{escape(parsed.body)}",
+                [[("취소", f"del:{item_id}"), ("메모로 바꾸기", f"tomemo:{item_id}")]],
+            )
+            return f"{head} · {parsed.body}"
+
+        if force == "reminder":
+            msg = "시간을 못 알아들었어요. 예: /r 내일 15:00 치과"
+            await self._send(escape(msg))
+            return msg
+
+        item_id = self.db.add_memo(text)
+        note = ""
+        if not self.llm and timeparse.has_hint(text):
+            note = "\n<i>알림이 필요하면 /r 내일 15:00 치과 처럼 보내 주세요.</i>"
+        await self._send(f"📝 메모 #{item_id}{note}", [[("취소", f"del:{item_id}")]])
+        return f"📝 메모 #{item_id}"
+
+    async def _capture_links(self, text: str, urls: List[str]) -> str:
+        note = links.URL_RE.sub("", text).strip()
+        receipts = []
+        for url in urls[:5]:
+            item_id = self.db.add_link(url, note, raw=text)
+            pending = "\n<i>요약 중…</i>" if self.llm else ""
+            msg = await self._send(f"🔗 저장 #{item_id}\n{escape(url)}{pending}", [[("삭제", f"del:{item_id}")]])
+            if msg:
+                self.db.set_link_message(item_id, msg["message_id"])
+            receipts.append(f"🔗 링크 #{item_id}")
+        self._wake()
+        return " ".join(receipts)
+
+    async def _llm_parse(self, text: str, now: datetime) -> Optional[Parsed]:
+        assert self.llm is not None
+        system = (
+            "너는 한국어 일정 문장을 해석하는 파서다. "
+            f"현재 시각은 {now:%Y-%m-%d %H:%M} ({WEEKDAYS[now.weekday()]}요일)이다. "
+            "문장이 특정 시각에 알림을 받고 싶은 할 일이면 is_reminder=true, "
+            "datetime은 현지 시각 YYYY-MM-DDTHH:MM 형식(시각이 없으면 09:00). "
+            "반복이면 recurrence를 daily, weekdays, weekends, weekly:N(월=0…일=6), monthly:N(일자, 말일=31) 중 하나로, "
+            "반복이 아니면 none. text에는 시간 표현을 뺀 할 일만 쓴다. "
+            "일정이 아니면 is_reminder=false, datetime과 text는 빈 문자열, recurrence는 none."
+        )
+        try:
+            data = await self.llm.chat_json(system, text, REMINDER_SCHEMA)
+        except Exception as e:
+            log.warning("LLM reminder parse failed: %r", e)
+            return None
+        if not data.get("is_reminder"):
+            return None
+        try:
+            local = datetime.fromisoformat(str(data.get("datetime", "")).strip())
+        except ValueError:
+            return None
+        local = local.replace(tzinfo=self.s.tz) if local.tzinfo is None else local.astimezone(self.s.tz)
+        body = str(data.get("text") or "").strip() or text
+        recur = str(data.get("recurrence") or "none").strip()
+        if RECUR_RE.match(recur):
+            clock = time(local.hour, local.minute)
+            return Parsed(timeparse.next_occurrence(recur, clock, now), recur, body)
+        if not (now < local < now + timedelta(days=730)):
+            return None
+        return Parsed(local, None, body)
+
+    # ---------------------------------------------------------- commands
+
+    async def on_command(self, text: str) -> None:
+        head, _, arg = text.partition(" ")
+        cmd = head.split("@")[0].lower()
+        if "_" in cmd:  # tappable form: /del_12
+            cmd, _, inline_arg = cmd.partition("_")
+            arg = inline_arg or arg
+        arg = arg.strip()
+
+        if cmd in ("/start", "/help"):
+            await self._send(HELP)
+        elif cmd == "/today":
+            await self._send(self.day_summary("📅 오늘 남은 일정"))
+        elif cmd == "/list":
+            await self._send(self._list_reminders())
+        elif cmd == "/memos":
+            await self._send(self._list_memos())
+        elif cmd == "/links":
+            await self._send(self._list_links())
+        elif cmd in ("/s", "/search"):
+            await self._send(self._search(arg) if arg else "검색어를 같이 보내 주세요. 예: /s 치과")
+        elif cmd == "/r":
+            await (self.capture(arg, force="reminder") if arg else self._send("예: /r 내일 15:00 치과"))
+        elif cmd == "/m":
+            await (self.capture(arg, force="memo") if arg else self._send("예: /m 우유 사기"))
+        elif cmd in ("/del", "/read"):
+            await self._set_status_command(cmd, arg)
+        else:
+            await self._send("모르는 명령이에요. /help")
+
+    async def _set_status_command(self, cmd: str, arg: str) -> None:
+        if not arg.isdigit() or self.db.get(int(arg)) is None:
+            await self._send("번호를 확인해 주세요. 예: /del 12")
+            return
+        item_id = int(arg)
+        if cmd == "/del":
+            self.db.set_status(item_id, "deleted")
+            await self._send(f"🗑 #{item_id} 삭제했어요.")
+        else:
+            self.db.set_status(item_id, "done")
+            await self._send(f"✅ #{item_id} 읽음 처리했어요.")
+
+    def _list_reminders(self) -> str:
+        rows = self.db.upcoming_reminders(30)
+        if not rows:
+            return "예정된 알림이 없어요."
+        now = self.now()
+        lines = ["<b>⏰ 예정된 알림</b>"]
+        for r in rows:
+            label = recur_label(r["recur"])
+            extra = f" 🔁{label}" if label else ""
+            lines.append(f"{fmt_due(self.local(r['due_at']), now)} {escape(r['body'])}{escape(extra)}  /del_{r['id']}")
+        return "\n".join(lines)
+
+    def _list_memos(self) -> str:
+        rows = self.db.recent("memo", 15)
+        if not rows:
+            return "메모가 없어요."
+        lines = ["<b>📝 최근 메모</b>"]
+        for r in rows:
+            d = self.local(r["created_at"])
+            lines.append(f"{d.month}/{d.day} {escape(_short(r['body'], 80))}  /del_{r['id']}")
+        return "\n".join(lines)
+
+    def _list_links(self) -> str:
+        rows = self.db.recent("link", 15)
+        if not rows:
+            return "안 읽은 링크가 없어요."
+        lines = [f"<b>🔗 안 읽은 링크 {self.db.count('link')}개</b>"]
+        for r in rows:
+            lines.append(f"• {escape(_short(r['title'] or r['url'], 60))}\n  {escape(r['url'])}\n  /read_{r['id']} /del_{r['id']}")
+        return "\n".join(lines)
+
+    def _search(self, q: str) -> str:
+        rows = self.db.search(q, 15)
+        if not rows:
+            return f"‘{escape(q)}’ 결과가 없어요."
+        icon = {"reminder": "⏰", "memo": "📝", "link": "🔗"}
+        lines = [f"<b>🔎 {escape(q)}</b>"]
+        for r in rows:
+            text = r["title"] or r["body"] or r["url"] or ""
+            lines.append(f"{icon[r['kind']]} #{r['id']} {escape(_short(text, 70))}")
+        return "\n".join(lines)
+
+    def day_summary(self, title: str) -> str:
+        now = self.now()
+        end = datetime.combine(now.date() + timedelta(days=1), time(0), tzinfo=self.s.tz)
+        reminders = self.db.reminders_between(now, end)
+        lines = [f"<b>{escape(title)}</b>"]
+        if reminders:
+            lines.append(f"\n⏰ 알림 {len(reminders)}개")
+            for r in reminders:
+                mark = " 🔁" if r["recur"] else ""
+                lines.append(f"• {self.local(r['due_at']):%H:%M} {escape(r['body'])}{mark}")
+        else:
+            lines.append("\n⏰ 남은 알림 없음")
+        unread = self.db.count("link")
+        if unread:
+            lines.append(f"\n🔗 안 읽은 링크 {unread}개")
+            for r in self.db.recent("link", 3):
+                lines.append(f"• {escape(_short(r['title'] or r['url'], 50))}")
+        return "\n".join(lines)
+
+    # --------------------------------------------------------- callbacks
+
+    async def on_callback(self, cq: Dict[str, Any]) -> None:
+        assert self.tg is not None
+        msg = cq.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        if chat_id is None or chat_id != self.chat:
+            await self.tg.answer_callback(cq["id"])
+            return
+        message_id = msg["message_id"]
+        original = escape(msg.get("text", ""))
+        action, *args = str(cq.get("data", "")).split(":")
+        item = self.db.get(int(args[0])) if args and args[0].isdigit() else None
+        if item is None:
+            await self.tg.answer_callback(cq["id"], "이미 없는 항목이에요")
+            return
+        item_id = item["id"]
+        toast: Optional[str] = None
+
+        if action == "del":
+            self.db.set_status(item_id, "deleted")
+            await self.tg.edit(chat_id, message_id, f"<s>{original}</s>\n🗑 취소했어요")
+        elif action == "tomemo":
+            self.db.to_memo(item_id)
+            body = escape(item["raw"] or item["body"])
+            await self.tg.edit(chat_id, message_id, f"📝 메모 #{item_id}\n{body}", [[("취소", f"del:{item_id}")]])
+        elif action == "snz" and len(args) == 2 and args[1].isdigit():
+            due = self.now() + timedelta(minutes=int(args[1]))
+            if item["recur"]:  # keep the series; snooze a one-off copy
+                self.db.add_reminder(item["body"], due, None, raw=item["raw"])
+            else:
+                self.db.reschedule(item_id, due)
+            await self.tg.edit(chat_id, message_id, f"{original}\n💤 {fmt_due(due, self.now())}에 다시 알려줄게요")
+        elif action == "stop":
+            self.db.set_status(item_id, "deleted")
+            await self.tg.edit(chat_id, message_id, f"{original}\n⏹ 반복을 멈췄어요")
+        elif action == "read":
+            self.db.set_status(item_id, "done")
+            toast = "읽음 처리했어요"
+            await self.tg.edit(chat_id, message_id, f"{original}\n✅ 읽음", [[("삭제", f"del:{item_id}")]])
+        await self.tg.answer_callback(cq["id"], toast)
+
+    # --------------------------------------------------------- reminders
+
+    async def _reminder_loop(self) -> None:
+        while True:
+            if self.is_leader:
+                try:
+                    self.db.recover_stuck_reminders(datetime.now(timezone.utc) - STUCK_SENDING)
+                    await self.fire_due()
+                    await self.maybe_briefing()
+                except Exception:
+                    log.exception("reminder tick failed")
+            await asyncio.sleep(TICK_SECONDS)
+
+    async def fire_due(self) -> None:
+        if self.tg is None or self.chat is None:
+            return
+        now = self.now()
+        for r in self.db.due_reminders(now):
+            if not self.db.claim_reminder(r["id"], now):
+                continue  # another instance took it
+            due = self.local(r["due_at"])
+            text = f"⏰ {escape(r['body'])}"
+            if now - due > LATE_AFTER:
+                text += f"\n<i>늦은 알림 · 원래 {fmt_due(due, now)}</i>"
+            snooze = [("10분 뒤", f"snz:{r['id']}:10"), ("1시간 뒤", f"snz:{r['id']}:60"), ("내일", f"snz:{r['id']}:1440")]
+            buttons = [snooze, [("반복 멈추기", f"stop:{r['id']}")]] if r["recur"] else [snooze]
+            try:
+                await self.tg.send(self.chat, text, buttons)
+            except Exception:
+                log.exception("failed to deliver reminder %s; will retry", r["id"])
+                self.db.release_reminder(r["id"])
+                return
+            if r["recur"]:
+                nxt = timeparse.next_occurrence(r["recur"], due.time(), max(now, due))
+                self.db.reschedule(r["id"], nxt)
+            else:
+                self.db.set_status(r["id"], "done")
+
+    async def maybe_briefing(self) -> None:
+        if self.s.briefing_time is None or self.chat is None:
+            return
+        now = self.now()
+        start = datetime.combine(now.date(), self.s.briefing_time, tzinfo=self.s.tz)
+        if not (start <= now < start + BRIEFING_WINDOW):
+            return
+        today = now.date().isoformat()
+        previous = self.db.kv_claim("briefing_date", today)
+        if previous is None:
+            return  # already sent today
+        d = now.date()
+        if not await self._send(self.day_summary(f"☀️ {d.month}/{d.day}({WEEKDAYS[d.weekday()]}) 브리핑")):
+            self.db.kv_set("briefing_date", previous)  # retry next tick
+
+    # ------------------------------------------------------------- links
+
+    async def _link_worker(self) -> None:
+        """Links are queued in the DB (summary_status = 'pending'), not in memory, so a
+        restart or a lease hand-over never loses one stuck at "요약 중…"."""
+        assert self._wake_links is not None
+        while True:
+            try:
+                await asyncio.wait_for(self._wake_links.wait(), timeout=LINK_SCAN_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+            self._wake_links.clear()
+            if self.is_leader:
+                await self.process_pending_links()
+
+    async def process_pending_links(self) -> None:
+        for row in self.db.pending_links():
+            if not self.is_leader:
+                return
+            try:
+                await self.process_link(row["id"])
+            except Exception:
+                log.exception("link %s failed", row["id"])
+                self.db.update_link(row["id"], None, None, "failed")
+
+    async def process_link(self, item_id: int) -> None:
+        row = self.db.get(item_id)
+        if row is None or row["status"] == "deleted" or row["summary_status"] != "pending":
+            return
+        message_id = row["tg_message_id"]
+        title, text = "", ""
+        if self.client is not None:
+            try:
+                title, text = await links.fetch(row["url"], self.client)
+            except Exception as e:
+                log.info("fetch %s failed: %r", item_id, e)
+        summary: Optional[str] = None
+        if not text:
+            status = "failed"
+        elif self.llm is None:
+            status = "skipped"
+        else:
+            try:
+                summary = (await self.llm.chat_text(SUMMARY_SYSTEM, f"제목: {title}\n\n{text[:6000]}"))[:800]
+                status = "done"
+            except Exception as e:
+                log.warning("summary %s failed: %r", item_id, e)
+                status = "failed"
+        self.db.update_link(item_id, title or None, summary, status)
+
+        row = self.db.get(item_id)
+        if message_id and self.tg and self.chat is not None and row is not None and row["status"] != "deleted":
+            await self.tg.edit(self.chat, message_id, link_text(row), [[("읽음", f"read:{item_id}"), ("삭제", f"del:{item_id}")]])
+
+
+def link_text(row: Row) -> str:
+    parts = [f"🔗 <b>{escape(row['title'] or '제목 없음')}</b> #{row['id']}", escape(row["url"])]
+    if row["body"]:
+        parts.append(f"📝 {escape(row['body'])}")
+    if row["summary"]:
+        parts.append("\n" + escape(row["summary"]))
+    elif row["summary_status"] == "failed":
+        parts.append("<i>요약 실패</i>")
+    return "\n".join(parts)
+
+
+def _short(text: str, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
