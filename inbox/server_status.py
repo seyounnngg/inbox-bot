@@ -313,22 +313,56 @@ def summary_text(status: Status, problems: Dict[str, Problem], now: datetime, tz
 
     uu = _dict(data.get("unattended_upgrades"))
     if uu:
-        if "last_check" in uu or "last_installed" in uu:
-            text = (
-                f"확인 {local(parse_utc(uu.get('last_check') or uu.get('last_run')), tz)}"
-                f" · 마지막 설치 {local(parse_utc(uu.get('last_installed')), tz)}"
-            )
-        else:  # older collector: one timestamp only
-            text = local(parse_utc(uu.get("last_run")), tz)
-        if uu.get("result"):
-            text += f" · {escape(str(uu['result']))}"
-        lines.append(f"<b>자동 업데이트</b> {text}")
+        lines.append(f"<b>자동 업데이트</b> {upgrades_text(uu, tz)}")
 
     errors = _list(data.get("errors"))
     if errors:
         shown = "; ".join(escape(str(e))[:80] for e in errors[:3])
         lines.append(f"\n⚠️ 수집 오류 {len(errors)}개: {shown}" + (" …" if len(errors) > 3 else ""))
     return "\n".join(lines)
+
+
+UPGRADE_RESULTS = {"nothing_to_do": "설치할 것 없음", "installed": "설치함", "error": "오류", "failed": "실패"}
+
+
+def _upgrade_result(code: Any) -> Optional[str]:
+    if not isinstance(code, str) or not code:
+        return None
+    return UPGRADE_RESULTS.get(code, code)  # unknown codes (and the legacy Korean "result") shown as is
+
+
+def upgrades_text(uu: Dict[str, Any], tz: ZoneInfo) -> str:
+    """'확인 12/08 15:37 · 설치할 것 없음 · 마지막 설치 12/04 15:11 (23개)'.
+
+    last_check / last_installed are {"at", "result", "packages"}; the top-level
+    last_run / result keys are only read for collectors from before that."""
+    if "last_check" not in uu and "last_installed" not in uu:  # old collector: one run, one result
+        text = local(parse_utc(uu.get("last_run")), tz)
+        result = _upgrade_result(uu.get("result"))
+        return text + (f" · {escape(result)}" if result else "")
+
+    check = uu.get("last_check")
+    if isinstance(check, dict):
+        check_at, result = parse_utc(check.get("at")), _upgrade_result(check.get("result"))
+    else:
+        check_at, result = parse_utc(check), None
+    check_at = check_at or parse_utc(uu.get("last_run"))
+    result = result or _upgrade_result(uu.get("result"))
+
+    inst = uu.get("last_installed")
+    count: Optional[int] = None
+    if isinstance(inst, dict):
+        inst_at = parse_utc(inst.get("at"))
+        if isinstance(inst.get("packages"), list):
+            count = len(inst["packages"])
+    else:
+        inst_at = parse_utc(inst)
+
+    parts = [f"확인 {local(check_at, tz)}"]
+    if result:
+        parts.append(escape(result))
+    parts.append(f"마지막 설치 {local(inst_at, tz)}" + (f" ({count}개)" if count and inst_at else ""))
+    return " · ".join(parts)
 
 
 def alert_text(broken: List[Problem], recovered: List[str]) -> Optional[str]:

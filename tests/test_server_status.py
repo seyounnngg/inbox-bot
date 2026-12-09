@@ -366,12 +366,56 @@ def test_hub_container_without_app_has_no_brackets(tmp_path):
     assert "🟢 Hub 서버\n" in bot.server_summary()
 
 
-def test_unattended_upgrades_last_installed(tmp_path):
+# unattended_upgrades block from F1's real status.json (generated_at 2026-12-09T10:41:40Z)
+REAL_UU = {
+    "timer_last": "Wed 2026-12-09 06:32:33 UTC",
+    "timer_next": "Wed 2026-12-09 20:10:12 UTC",
+    "last_check": {"at": "2026-12-08T06:37:07Z", "result": "nothing_to_do", "packages": []},
+    "last_installed": {
+        "at": "2026-12-04T06:11:44Z",
+        "result": "installed",
+        "packages": [
+            "bsdextrautils", "bsdutils", "eject", "fdisk", "libblkid1", "libfdisk1",
+            "liblastlog2-2", "libmount1", "libperl5.40", "libsmartcols1", "libssl3t64",
+            "libuuid1", "login", "mount", "openssl", "openssl-provider-legacy", "perl",
+            "perl-base", "perl-modules-5.40", "rsyslog", "util-linux", "util-linux-extra",
+            "uuid-runtime",
+        ],
+    },
+    "last_run": "2026-12-08T06:37:07Z",
+    "result": "설치할 것 없음",
+}
+
+
+def summary_with_uu(tmp_path, uu):
     bot, _, clock = setup(tmp_path)
     data = status(clock.now)
-    data["unattended_upgrades"] = {"last_check": "2026-12-09T05:50:16Z", "last_installed": "2026-12-05T21:10:00Z"}
+    data["unattended_upgrades"] = uu
     write(bot, data)
-    assert "자동 업데이트</b> 확인 12/09 14:50 · 마지막 설치 12/06 06:10" in bot.server_summary()
-    data["unattended_upgrades"]["last_installed"] = None
-    write(bot, data)
-    assert "마지막 설치 모름" in bot.server_summary()
+    return bot.server_summary()
+
+
+def test_unattended_upgrades_real_block(tmp_path):
+    text = summary_with_uu(tmp_path, copy.deepcopy(REAL_UU))
+    assert "자동 업데이트</b> 확인 12/08 15:37 · 설치할 것 없음 · 마지막 설치 12/04 15:11 (23개)" in text
+    assert "UTC" not in text  # timer_last / timer_next are not shown
+
+
+def test_unattended_upgrades_result_codes_in_korean(tmp_path):
+    uu = copy.deepcopy(REAL_UU)
+    uu["last_check"].update(result="installed", packages=["openssl"])
+    assert "확인 12/08 15:37 · 설치함 · 마지막 설치" in summary_with_uu(tmp_path, uu)
+
+
+def test_unattended_upgrades_nulls(tmp_path):
+    uu = copy.deepcopy(REAL_UU)
+    uu["last_installed"] = None
+    uu["last_check"]["result"] = "some_new_code"
+    text = summary_with_uu(tmp_path, uu)
+    assert "확인 12/08 15:37 · some_new_code · 마지막 설치 모름" in text
+    assert "(0개)" not in text and "(23개)" not in text
+
+
+def test_unattended_upgrades_old_format(tmp_path):
+    text = summary_with_uu(tmp_path, {"last_run": "2026-12-08T06:37:07Z", "result": "nothing_to_do"})
+    assert "자동 업데이트</b> 12/08 15:37 · 설치할 것 없음" in text

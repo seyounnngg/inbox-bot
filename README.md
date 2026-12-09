@@ -75,7 +75,7 @@ F1의 root 타이머가 1분마다 `/app/data/status.json`(schema 1)을 원자�
   - 값이 `null`인 항목은 "모름"으로 보여주고, 이상으로 치지 않아요.
   - 컨테이너에 `app` 필드가 있으면 컨테이너 이름 대신 그걸 보여줘요.
   - `hub-backend-app`은 "Hub 서버", `hub-frontend-app`은 "Hub 화면"으로 보여줘요. 컨테이너의 `app` 값(도메인, 여러 개면 `hgu.app, www.hgu.app`)을 괄호로 붙여요. 이름표는 `server_status.DISPLAY_NAMES`에 있어요.
-  - 자동 업데이트는 `unattended_upgrades.last_check`(확인)와 `last_installed`(마지막 설치)를 보여줘요. 두 값이 없는 옛 형식이면 `last_run`을 보여줘요.
+  - 자동 업데이트는 `unattended_upgrades.last_check`와 `last_installed` 객체(`at`, `result`, `packages`)로 "확인 12/08 15:37 · 설치할 것 없음 · 마지막 설치 12/04 15:11 (23개)"처럼 보여줘요. 개수는 `packages` 길이예요. `result` 코드는 한글로 바꿔요(`nothing_to_do` → 설치할 것 없음, `installed` → 설치함). 모르는 코드는 그대로 보여줘요. `timer_last`/`timer_next`는 쓰지 않아요. 위층의 `last_run`/`result`는 옛 형식일 때만 읽어요.
 - **이상 기준:**
   - 컨테이너가 running이 아님 / OOM으로 종료됨 / 재시작 횟수가 늘어남 (늘어난 뒤 10분 동안)
   - 디스크 사용률 85% 이상
