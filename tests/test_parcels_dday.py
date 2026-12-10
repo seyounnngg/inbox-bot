@@ -288,3 +288,42 @@ def test_help_mentions_new_commands(tmp_path):
     bot, tg, clock, tr = setup(tmp_path)
     run(bot.on_command("/help"))
     assert "/track" in last(tg)[1] and "/parcels" in last(tg)[1] and "/dday" in last(tg)[1]
+
+
+def test_failure_streak_alerts_once_after_a_day_and_resets(tmp_path):
+    bot, tg, clock, tr = setup(tmp_path)
+    tr.events[CJ] = TrackerError("Internal error")  # self-hosted: not found and broken look alike
+    run(bot.on_command("/track 601234567890 CJ"))
+    assert "아직 조회되지 않아요" in last(tg)[1]
+    for _ in range(30):
+        clock.now += timedelta(hours=1)
+        run(bot.check_parcels())
+    assert sum("하루째 조회가 안 돼요" in t for _, t, _ in tg.sent) == 1
+    tr.events[CJ] = ev("IN_TRANSIT")
+    clock.now += timedelta(hours=1)
+    run(bot.check_parcels())
+    p = bot.db.get_parcel(1)
+    assert p["fail_since"] is None and p["fail_alerted"] == 0 and "이동 중" in last(tg)[1]
+
+
+def test_self_hosted_skips_carrier_search():
+    async def go():
+        def handler(request):
+            raise AssertionError("no request expected")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            assert await Tracker("http://172.17.0.1:8179/", client).guess_carriers("123") == []
+    asyncio.run(go())
+
+
+def test_old_parcels_table_gets_new_columns(tmp_path):
+    import sqlite3
+    from inbox.db import DB
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE parcels (id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL, carrier TEXT, "
+                "alias TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', last_code TEXT, last_desc TEXT, "
+                "last_time TEXT, next_check TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    con.commit(); con.close()
+    db = DB(path)
+    pid = db.add_parcel("601234567890", "", "kr.epost", None)
+    assert db.get_parcel(pid)["fail_alerted"] == 0

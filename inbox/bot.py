@@ -39,6 +39,7 @@ VOICE_MAX_SECONDS = 600                   # Whisper limit: 10 minutes
 PARCEL_CHECK_EVERY = timedelta(hours=1)
 PARCEL_MAX_AGE = timedelta(days=14)
 PARCEL_LOOP_SECONDS = 60
+PARCEL_FAIL_ALERT = timedelta(hours=24)  # nothing but lookup failures this long → tell the user once
 TRACKER_AUTH_ALERT_KEY = "tracker_auth_alert"
 VOICE_FAILED = "🎤 음성 인식을 못 했어요. 글로 보내 주세요."
 
@@ -708,8 +709,8 @@ class InboxBot:
             return head + "\n⚠️ 택배 조회 키가 맞지 않거나 만료됐어요. 1시간마다 다시 시도해요.", cancel
         except TrackerError as e:
             log.info("first parcel check failed: %s", e)
-            self.db.update_parcel(p["id"], next_check=utc(now + PARCEL_CHECK_EVERY))
-            return head + "\n조회가 잠시 안 돼요. 1시간마다 다시 확인할게요.", cancel
+            self.db.update_parcel(p["id"], next_check=utc(now + PARCEL_CHECK_EVERY), fail_since=utc(now))
+            return head + "\n아직 조회되지 않아요 (송장번호·택배사가 맞는지 확인해 주세요). 1시간마다 다시 확인할게요.", cancel
         fields: Dict[str, Any] = {"next_check": utc(now + PARCEL_CHECK_EVERY)}
         if event is None:
             self.db.update_parcel(p["id"], **fields)
@@ -773,7 +774,10 @@ class InboxBot:
                 return
             except TrackerError as e:
                 log.info("parcel %s check failed: %s", p["id"], e)
+                await self._parcel_failed(p, now)
                 continue
+            if p["fail_since"] or p["fail_alerted"]:
+                self.db.update_parcel(p["id"], fail_since=None, fail_alerted=0)
             if event is None or event.code == p["last_code"]:
                 continue
             at = utc(event.time) if event.time else None
@@ -784,6 +788,20 @@ class InboxBot:
                 await self._send(f"📦 <b>{name}</b>\n{line}\n추적을 끝냈어요.")
             else:
                 await self._send(f"📦 <b>{name}</b>\n{line}", [[("추적 취소", f"pcancel:{p['id']}")]])
+
+    async def _parcel_failed(self, p: Row, now: datetime) -> None:
+        """Count a failure streak; after PARCEL_FAIL_ALERT of nothing else, say so once."""
+        if not p["fail_since"]:
+            self.db.update_parcel(p["id"], fail_since=utc(now))
+            return
+        if p["fail_alerted"] or now - from_iso(p["fail_since"]) < PARCEL_FAIL_ALERT:
+            return
+        self.db.update_parcel(p["id"], fail_alerted=1)
+        await self._send(
+            f"📦 <b>{escape(self._parcel_name(p))}</b> 하루째 조회가 안 돼요.\n"
+            "송장번호·택배사를 확인해 주세요. 맞다면 택배사 사이트나 조회 서버 문제일 수 있어요. 계속 1시간마다 확인해요.",
+            [[("추적 취소", f"pcancel:{p['id']}")]],
+        )
 
     async def _tracker_auth_alert(self, now: datetime) -> None:
         if self.db.kv_claim(TRACKER_AUTH_ALERT_KEY, now.date().isoformat()) is None:

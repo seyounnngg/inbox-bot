@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS parcels (
     last_desc   TEXT,
     last_time   TEXT,
     next_check  TEXT,
+    fail_since  TEXT,                         -- first lookup failure of the current streak
+    fail_alerted INTEGER NOT NULL DEFAULT 0,  -- the "a day of failures" message went out
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
@@ -94,6 +96,10 @@ class DB:
         with self._conn() as c:
             c.execute("PRAGMA journal_mode=WAL")
             c.executescript(SCHEMA)
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(parcels)")}
+            for name, ddl in (("fail_since", "TEXT"), ("fail_alerted", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in cols:  # parcels table from before these columns
+                    c.execute(f"ALTER TABLE parcels ADD COLUMN {name} {ddl}")
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:

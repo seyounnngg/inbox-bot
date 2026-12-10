@@ -4,6 +4,10 @@ github.com/shlee322/delivery-tracker at TRACKER_URL).
 Cloud auth: "Authorization: TRACKQL-API-KEY <client_id>:<client_secret>". Free credentials expire
 every 21 days; an UNAUTHENTICATED error is reported to the user once a day.
 Never log the Authorization header.
+
+A self-hosted server reports every failure, NOT_FOUND included, as INTERNAL ("Internal error"),
+so "no such parcel yet" and "the carrier scraper broke" look the same: track() raises TrackerError
+for both, and the bot says so only after a day of nothing but failures.
 """
 from __future__ import annotations
 
@@ -128,7 +132,8 @@ class Tracker:
         self._url = url
         self._client = client
         self._headers = {"Content-Type": "application/json"}
-        if client_id and client_secret:
+        self.cloud = bool(client_id and client_secret)  # self-hosted has no carrier search
+        if self.cloud:
             self._headers["Authorization"] = f"TRACKQL-API-KEY {client_id}:{client_secret}"
 
     async def _query(self, query: str, variables: Dict[str, Any]) -> Dict[str, Any]:
@@ -174,7 +179,10 @@ class Tracker:
         )
 
     async def guess_carriers(self, number: str) -> List[Tuple[str, str]]:
-        """Carriers the API thinks fit this number, best first ([] when it has no idea)."""
+        """Carriers the API thinks fit this number, best first ([] when it has no idea).
+        Self-hosted servers have no carriers(searchText) / Carrier.name: skip the doomed request."""
+        if not self.cloud:
+            return []
         data = await self._query(CARRIER_QUERY, {"q": number})
         out: List[Tuple[str, str]] = []
         for edge in ((data.get("carriers") or {}).get("edges") or []):
