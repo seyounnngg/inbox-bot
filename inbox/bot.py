@@ -10,11 +10,12 @@ from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
-from . import graph, links, server_status, timeparse
+from . import dday, graph, links, parcels, server_status, timeparse
 from .config import Settings
-from .db import DB, Row, from_iso
+from .db import DB, Row, from_iso, utc_iso as utc
 from .fmt import fmt_due, recur_label
 from .llm import LLM
+from .parcels import Tracker, TrackerAuthError, TrackerError
 from .telegram import Buttons, Telegram, TelegramError
 from .timeparse import RECUR_RE, WEEKDAYS, Parsed
 from .whisper import NoSpeech, Whisper, WhisperUnavailable
@@ -35,6 +36,10 @@ LINK_SCAN_SECONDS = 15
 SERVER_STATE_KEY = "server_state"
 VOICE_MAX_BYTES = 20 * 1024 * 1024        # Bot API download limit (Whisper accepts 25 MB)
 VOICE_MAX_SECONDS = 600                   # Whisper limit: 10 minutes
+PARCEL_CHECK_EVERY = timedelta(hours=1)
+PARCEL_MAX_AGE = timedelta(days=14)
+PARCEL_LOOP_SECONDS = 60
+TRACKER_AUTH_ALERT_KEY = "tracker_auth_alert"
 VOICE_FAILED = "🎤 음성 인식을 못 했어요. 글로 보내 주세요."
 
 HELP = (
@@ -53,6 +58,9 @@ HELP = (
     "/r 내용 — 리마인더로 저장\n"
     "/m 내용 — 메모로 저장\n"
     "/server 서버 상태\n"
+    "/track 송장번호 [별칭] — 택배 추적 (또는 <code>택배 1234… 키보드</code>)\n"
+    "/parcels 추적 중인 택배\n"
+    "/dday 다가오는 기념일 (등록: <code>12/25 크리스마스 D-day</code>, <code>매년 3/14 엄마 생일</code>)\n"
     "/graph 최근 24시간 그래프"
 )
 
@@ -86,6 +94,7 @@ class InboxBot:
         client: Optional[httpx.AsyncClient],
         clock: Optional[Callable[[], datetime]] = None,
         whisper: Optional[Whisper] = None,
+        tracker: Optional[Tracker] = None,
     ) -> None:
         self.s = settings
         self.db = db
@@ -94,6 +103,7 @@ class InboxBot:
         self.client = client
         self._clock = clock
         self.whisper = whisper
+        self.tracker = tracker
         # Lease identity. During a Hub redeploy two containers share the DB for ~15 s;
         # only the lease holder polls Telegram, sends reminders and summarises links.
         self.instance_id = uuid.uuid4().hex
@@ -135,6 +145,7 @@ class InboxBot:
             asyncio.create_task(self._poll_loop()),
             asyncio.create_task(self._reminder_loop()),
             asyncio.create_task(self._link_worker()),
+            asyncio.create_task(self._parcel_loop()),
         ]
 
     # ------------------------------------------------------------- lease
@@ -262,6 +273,15 @@ class InboxBot:
         """Save a message as link / reminder / memo. Returns a one-line plain-text receipt.
         `transcript` (voice input) is echoed in the confirmation so a mishearing is visible."""
         heard = f"\n🎤 받아쓴 내용: {escape(transcript)}" if transcript else ""
+        if force is None:
+            request = parcels.split_request(text)
+            if request:
+                await self.track_parcel(*request)
+                return f"📦 택배 {request[0]}"
+            if dday.looks_like(text):
+                receipt = await self.add_dday(text, heard)
+                if receipt:
+                    return receipt
         urls = links.find_urls(text) if force is None else []
         if urls:
             return await self._capture_links(text, urls, heard)
@@ -380,6 +400,23 @@ class InboxBot:
             await self._send(self.server_summary())
         elif cmd == "/graph":
             await self.send_graph()
+        elif cmd == "/track":
+            head_arg, _, alias = arg.partition(" ")
+            number = parcels.normalize_number(head_arg) if head_arg else None
+            if number:
+                await self.track_parcel(number, alias.strip())
+            else:
+                await self._send("송장번호를 같이 보내 주세요. 예: /track 601234567890 키보드")
+        elif cmd == "/parcels":
+            text, buttons = self.parcel_list()
+            await self._send(text, buttons)
+        elif cmd == "/dday":
+            if arg:
+                if not await self.add_dday(arg, ""):
+                    await self._send("날짜를 못 알아들었어요. 예: /dday 12/25 크리스마스")
+            else:
+                text, buttons = self.dday_list()
+                await self._send(text, buttons)
         elif cmd in ("/del", "/read"):
             await self._set_status_command(cmd, arg)
         else:
@@ -470,6 +507,9 @@ class InboxBot:
         message_id = msg["message_id"]
         original = escape(msg.get("text", ""))
         action, *args = str(cq.get("data", "")).split(":")
+        if action in ("pcar", "pcancel", "ddel", "dyear"):
+            await self.on_extra_callback(cq, action, args, chat_id, message_id, original)
+            return
         item = self.db.get(int(args[0])) if args and args[0].isdigit() else None
         if item is None:
             await self.tg.answer_callback(cq["id"], "이미 없는 항목이에요")
@@ -510,6 +550,7 @@ class InboxBot:
                     await self.fire_due()
                     await self.maybe_briefing()
                     await self.check_server()
+                    await self.check_ddays()
                 except Exception:
                     log.exception("reminder tick failed")
             await self._sleep_until_next_reminder()
@@ -571,6 +612,267 @@ class InboxBot:
         d = now.date()
         if not await self._send(self.day_summary(f"☀️ {d.month}/{d.day}({WEEKDAYS[d.weekday()]}) 브리핑")):
             self.db.kv_set("briefing_date", previous)  # retry next tick
+
+    # ---------------------------------------------------- parcels / ddays
+
+    async def on_extra_callback(
+        self, cq: Dict[str, Any], action: str, args: List[str], chat_id: int, message_id: int, original: str
+    ) -> None:
+        assert self.tg is not None
+        toast: Optional[str] = None
+        target = int(args[0]) if args and args[0].isdigit() else None
+        if action in ("pcar", "pcancel"):
+            p = self.db.get_parcel(target) if target is not None else None
+            if p is None or p["status"] not in ("pending", "active"):
+                await self.tg.answer_callback(cq["id"], "이미 끝난 택배예요")
+                return
+            if action == "pcancel":
+                self.db.finish_parcel(p["id"], "cancelled")
+                await self.tg.edit(chat_id, message_id, f"<s>{original}</s>\n🗑 {escape(self._parcel_name(p))} 추적을 취소했어요")
+            elif len(args) == 2 and p["status"] == "pending":
+                self.db.update_parcel(p["id"], carrier=args[1], status="active")
+                text, buttons = await self._first_check(self.db.get_parcel(p["id"]))
+                await self.tg.edit(chat_id, message_id, text, buttons)
+            else:
+                toast = "이미 택배사를 골랐어요"
+        else:
+            d = self.db.get_dday(target) if target is not None else None
+            if d is None or d["status"] == "deleted":
+                await self.tg.answer_callback(cq["id"], "이미 없는 기념일이에요")
+                return
+            if action == "ddel":
+                self.db.update_dday(d["id"], status="deleted")
+                await self.tg.edit(chat_id, message_id, f"<s>{original}</s>\n🗑 {escape(d['title'])} 삭제했어요")
+            else:  # dyear: toggle every year / once
+                today = self.now().date()
+                if d["year"] is None:
+                    occ = dday.next_occurrence(d["month"], d["day"], None, today)
+                    self.db.update_dday(d["id"], year=occ.year if occ else today.year, status="active")
+                else:
+                    self.db.update_dday(d["id"], year=None, status="active")
+                text, buttons = self._dday_receipt(self.db.get_dday(d["id"]))
+                await self.tg.edit(chat_id, message_id, text, buttons)
+        await self.tg.answer_callback(cq["id"], toast)
+
+    # parcels
+
+    @staticmethod
+    def _parcel_name(p: Row) -> str:
+        return p["alias"] or p["number"]
+
+    def _event_line(self, code: Optional[str], desc: Optional[str], at: Optional[str]) -> str:
+        when = f"{self.local(at):%m/%d %H:%M} " if at else ""
+        icon = parcels.STATUS_ICON.get(code or "", "📦")
+        detail = f" · {escape(desc)}" if desc else ""
+        return f"{icon} {when}{escape(parcels.status_text(code))}{detail}"
+
+    async def track_parcel(self, number: str, alias: str) -> None:
+        if self.tracker is None:
+            await self._send("📦 택배 조회가 설정되지 않았어요 (TRACKER_CLIENT_ID / TRACKER_CLIENT_SECRET).")
+            return
+        existing = self.db.find_tracked_parcel(number)
+        if existing is not None:
+            await self._send(f"📦 이미 추적 중이에요: {escape(self._parcel_name(existing))}", [[("추적 취소", f"pcancel:{existing['id']}")]])
+            return
+        carrier, alias = parcels.carrier_in(alias)
+        parcel_id = self.db.add_parcel(number, alias, carrier, None, created=self.now())
+        p = self.db.get_parcel(parcel_id)
+        if carrier:
+            text, buttons = await self._first_check(p)
+            await self._send(text, buttons)
+            return
+        try:
+            guessed = await self.tracker.guess_carriers(number)
+        except TrackerError as e:
+            log.info("carrier guess failed: %s", e)
+            guessed = []
+        options: List[tuple] = []
+        for cid, name in guessed + [(c, parcels.carrier_name(c)) for c in parcels.DEFAULT_CANDIDATES]:
+            if cid not in [o[0] for o in options] and len(options) < 6:
+                options.append((cid, parcels.CARRIER_NAMES.get(cid, name)))
+        rows = [[(name, f"pcar:{parcel_id}:{cid}") for cid, name in options[i:i + 2]] for i in range(0, len(options), 2)]
+        rows.append([("취소", f"pcancel:{parcel_id}")])
+        label = f" ({escape(alias)})" if alias else ""
+        await self._send(f"📦 <code>{escape(number)}</code>{label}\n택배사를 골라 주세요.", rows)
+
+    async def _first_check(self, p: Row) -> tuple:
+        """Look the parcel up right after its carrier is known; hourly checks follow."""
+        assert self.tracker is not None
+        now = self.now()
+        head = f"📦 <b>{escape(self._parcel_name(p))}</b> · {escape(parcels.carrier_name(p['carrier']))} <code>{escape(p['number'])}</code>"
+        cancel = [[("추적 취소", f"pcancel:{p['id']}")]]
+        try:
+            event = await self.tracker.track(p["carrier"], p["number"])
+        except TrackerAuthError:
+            self.db.update_parcel(p["id"], next_check=utc(now + PARCEL_CHECK_EVERY))
+            return head + "\n⚠️ 택배 조회 키가 맞지 않거나 만료됐어요. 1시간마다 다시 시도해요.", cancel
+        except TrackerError as e:
+            log.info("first parcel check failed: %s", e)
+            self.db.update_parcel(p["id"], next_check=utc(now + PARCEL_CHECK_EVERY))
+            return head + "\n조회가 잠시 안 돼요. 1시간마다 다시 확인할게요.", cancel
+        fields: Dict[str, Any] = {"next_check": utc(now + PARCEL_CHECK_EVERY)}
+        if event is None:
+            self.db.update_parcel(p["id"], **fields)
+            return head + "\n아직 조회되는 정보가 없어요. 1시간마다 확인해서 바뀌면 알려줄게요.", cancel
+        fields.update(last_code=event.code, last_desc=event.description, last_time=utc(event.time) if event.time else None)
+        self.db.update_parcel(p["id"], **fields)
+        line = self._event_line(event.code, event.description, fields["last_time"])
+        if event.code == parcels.DELIVERED:
+            self.db.finish_parcel(p["id"], "done")
+            return f"{head}\n{line}\n이미 배송이 끝났어요.", None
+        return f"{head}\n{line}\n상태가 바뀌면 알려줄게요.", cancel
+
+    def parcel_list(self) -> tuple:
+        rows = self.db.tracked_parcels()
+        if not rows:
+            return "추적 중인 택배가 없어요.", None
+        lines = [f"<b>📦 추적 중인 택배 {len(rows)}개</b>"]
+        buttons = []
+        for p in rows:
+            name = self._parcel_name(p)
+            lines.append(f"\n<b>{escape(name)}</b> · {escape(parcels.carrier_name(p['carrier']))} <code>{escape(p['number'])}</code>")
+            if p["status"] == "pending":
+                lines.append("택배사를 아직 안 골랐어요")
+            else:
+                lines.append(self._event_line(p["last_code"], p["last_desc"], p["last_time"]))
+            buttons.append([(f"🗑 {_short(name, 20)} 취소", f"pcancel:{p['id']}")])
+        return "\n".join(lines), buttons
+
+    async def _parcel_loop(self) -> None:
+        while True:
+            await asyncio.sleep(PARCEL_LOOP_SECONDS)
+            if self.is_leader and self.tracker is not None:
+                try:
+                    await self.check_parcels()
+                except Exception:
+                    log.exception("parcel check failed")
+
+    async def check_parcels(self) -> None:
+        """Hourly lookup of each tracked parcel; a message only when the status code changes.
+        Ends on delivery or after 14 days. The next_check compare-and-set keeps two instances apart."""
+        if self.tracker is None or self.chat is None:
+            return
+        now = self.now()
+        for p in self.db.tracked_parcels():
+            name = escape(self._parcel_name(p))
+            if now - self.local(p["created_at"]) > PARCEL_MAX_AGE:
+                if self.db.finish_parcel(p["id"], "expired") and p["status"] == "active":
+                    last = self._event_line(p["last_code"], p["last_desc"], p["last_time"])
+                    await self._send(f"📦 <b>{name}</b> 14일이 지나 추적을 끝냈어요.\n마지막: {last}")
+                continue
+            if p["status"] != "active":
+                continue
+            if p["next_check"] and from_iso(p["next_check"]) > now:
+                continue
+            if not self.db.claim_parcel_check(p["id"], p["next_check"], now + PARCEL_CHECK_EVERY):
+                continue
+            try:
+                event = await self.tracker.track(p["carrier"], p["number"])
+            except TrackerAuthError:
+                await self._tracker_auth_alert(now)
+                return
+            except TrackerError as e:
+                log.info("parcel %s check failed: %s", p["id"], e)
+                continue
+            if event is None or event.code == p["last_code"]:
+                continue
+            at = utc(event.time) if event.time else None
+            self.db.update_parcel(p["id"], last_code=event.code, last_desc=event.description, last_time=at)
+            line = self._event_line(event.code, event.description, at)
+            if event.code == parcels.DELIVERED:
+                self.db.finish_parcel(p["id"], "done")
+                await self._send(f"📦 <b>{name}</b>\n{line}\n추적을 끝냈어요.")
+            else:
+                await self._send(f"📦 <b>{name}</b>\n{line}", [[("추적 취소", f"pcancel:{p['id']}")]])
+
+    async def _tracker_auth_alert(self, now: datetime) -> None:
+        if self.db.kv_claim(TRACKER_AUTH_ALERT_KEY, now.date().isoformat()) is None:
+            return  # already told today
+        await self._send(
+            "⚠️ 택배 조회 키가 맞지 않거나 만료됐어요.\n"
+            "console.tracker.delivery 에서 Credentials를 새로 만들어 Hub 환경변수 "
+            "TRACKER_CLIENT_ID / TRACKER_CLIENT_SECRET 을 바꿔 주세요. (무료 키는 21일마다 만료)"
+        )
+
+    # ddays
+
+    async def add_dday(self, text: str, heard: str) -> Optional[str]:
+        parsed = dday.parse(text, self.now())
+        if parsed is None:
+            return None
+        dday_id = self.db.add_dday(parsed.title, parsed.month, parsed.day, parsed.year, raw=text)
+        d = self.db.get_dday(dday_id)
+        now = self.now()
+        occ = dday.next_occurrence(d["month"], d["day"], d["year"], now.date())
+        if occ is not None:  # notices whose time already passed are not sent late on registration
+            for days in dday.NOTICE_DAYS:
+                at = datetime.combine(occ - timedelta(days=days), dday.NOTICE_TIME, tzinfo=self.s.tz)
+                if at <= now:
+                    self.db.claim_dday_notice(dday_id, occ.isoformat(), days)
+        text_out, buttons = self._dday_receipt(d)
+        await self._send(text_out + heard, buttons)
+        return f"📅 {parsed.title}"
+
+    def _dday_when(self, d: Row) -> tuple:
+        today = self.now().date()
+        occ = dday.next_occurrence(d["month"], d["day"], d["year"], today)
+        if occ is None:
+            return None, ""
+        return occ, f"{occ.month}/{occ.day}({WEEKDAYS[occ.weekday()]}) {dday.d_label((occ - today).days)}"
+
+    def _dday_receipt(self, d: Row) -> tuple:
+        _, when = self._dday_when(d)
+        repeat = "🔁 매년" if d["year"] is None else "한 번만"
+        toggle = ("한 번만으로 바꾸기" if d["year"] is None else "매년 반복으로 바꾸기", f"dyear:{d['id']}")
+        text = f"📅 <b>{escape(d['title'])}</b> · {when} · {repeat}\n7일 전, 1일 전, 당일 09:00에 알려줄게요."
+        return text, [[toggle, ("삭제", f"ddel:{d['id']}")]]
+
+    def dday_list(self) -> tuple:
+        items = []
+        for d in self.db.active_ddays():
+            occ, when = self._dday_when(d)
+            if occ is not None:
+                items.append((occ, d, when))
+        if not items:
+            return "등록된 기념일이 없어요. 예: <code>12/25 크리스마스 D-day</code>", None
+        items.sort(key=lambda x: (x[0], x[1]["id"]))
+        lines = ["<b>📅 다가오는 기념일</b>"]
+        buttons = []
+        for occ, d, when in items[:20]:
+            mark = " 🔁" if d["year"] is None else ""
+            lines.append(f"• {when} <b>{escape(d['title'])}</b>{mark}")
+            buttons.append([(f"🗑 {_short(d['title'], 20)}", f"ddel:{d['id']}")])
+        return "\n".join(lines), buttons
+
+    async def check_ddays(self) -> None:
+        """7 days before, 1 day before and on the day, from 09:00. Each notice is claimed in
+        dday_sent first, so it goes out once even with two instances or a restart."""
+        if self.tg is None or self.chat is None:
+            return
+        now = self.now()
+        today = now.date()
+        if now.time() < dday.NOTICE_TIME:
+            return
+        for d in self.db.active_ddays():
+            occ = dday.next_occurrence(d["month"], d["day"], d["year"], today)
+            if occ is None:
+                self.db.update_dday(d["id"], status="done")
+                continue
+            days = (occ - today).days
+            if days not in dday.NOTICE_DAYS:
+                continue
+            if not self.db.claim_dday_notice(d["id"], occ.isoformat(), days):
+                continue
+            title = escape(d["title"])
+            date_txt = f"{occ.month}/{occ.day}({WEEKDAYS[occ.weekday()]})"
+            if days == 0:
+                text = f"🎉 오늘은 <b>{title}</b> (D-day)"
+            elif days == 1:
+                text = f"📅 내일은 <b>{title}</b> · {date_txt} D-1"
+            else:
+                text = f"📅 <b>{title}</b> 일주일 남았어요 · {date_txt} D-{days}"
+            if not await self._send(text):
+                self.db.release_dday_notice(d["id"], occ.isoformat(), days)
 
     # ------------------------------------------------------------ server
 

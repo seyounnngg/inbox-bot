@@ -18,6 +18,7 @@ from .config import load_dotenv, load_settings
 from .db import DB
 from .llm import LLM
 from .telegram import Telegram
+from .parcels import Tracker
 from .whisper import Whisper
 
 log = logging.getLogger("inbox")
@@ -44,7 +45,11 @@ def create_app() -> FastAPI:
         cpu = asyncio.Lock()  # Ollama and Whisper share F1's CPU: run one job at a time
         llm = LLM(settings.ollama_url, settings.ollama_model, client, lock=cpu) if settings.llm_enabled else None
         whisper = Whisper(settings.whisper_url, client, lock=cpu, prompt=settings.whisper_prompt) if settings.whisper_url else None
-        bot = InboxBot(settings, db, tg, llm, client, whisper=whisper)
+        tracker = (
+            Tracker(settings.tracker_url, client, settings.tracker_client_id, settings.tracker_client_secret)
+            if settings.tracker_enabled else None
+        )
+        bot = InboxBot(settings, db, tg, llm, client, whisper=whisper, tracker=tracker)
         app.state.bot = bot
 
         tasks = bot.start() if tg else []
@@ -55,8 +60,9 @@ def create_app() -> FastAPI:
         if settings.api_token and not api_enabled:
             log.warning("API_TOKEN 이 %d자보다 짧아 /api/capture 를 껐습니다 (openssl rand -hex 32)", MIN_API_TOKEN_LENGTH)
         log.info(
-            "inbox started (instance=%s, tz=%s, llm=%s, whisper=%s, api=%s, db=%s)",
+            "inbox started (instance=%s, tz=%s, llm=%s, whisper=%s, tracker=%s, api=%s, db=%s)",
             bot.instance_id[:8], settings.tz.key, "on" if llm else "off", "on" if whisper else "off",
+            "on" if tracker else "off",
             "on" if api_enabled else "off", settings.db_path,
         )
         try:

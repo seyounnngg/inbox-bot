@@ -166,6 +166,19 @@ def parse(text: str, now: datetime, default_time: time = time(9, 0)) -> Optional
     return None
 
 
+def take_date(text: str, now: datetime) -> Tuple[Optional[date], str]:
+    """The first date in the text (same rules as reminders: 오늘/내일, 요일, 12월 25일, 12/25),
+    always today or later, and the text with it removed."""
+    w = _Work(normalize_numbers(text))
+    d, _ = _take_date(w, now)
+    return d, re.sub(r"\s+", " ", w.s).strip()
+
+
+def has_clock_time(text: str) -> bool:
+    """True when the text names a time of day ("3시", "15:00", "오후 3시 반")."""
+    return _take_time(_Work(normalize_numbers(text))) is not None
+
+
 def date_table(today: date, days: int = 60) -> str:
     """'2026-12-09 수 (오늘)' lines from today on, for the LLM: small models get weekdays wrong."""
     names = {0: " (오늘)", 1: " (내일)", 2: " (모레)"}

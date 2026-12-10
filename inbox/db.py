@@ -24,6 +24,41 @@ CREATE TABLE IF NOT EXISTS items (
     updated_at     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_items_kind_status_due ON items (kind, status, due_at);
+-- Parcels being tracked. status: pending (carrier not chosen) / active / done (delivered) /
+-- expired (14 days) / cancelled. next_check is the claim slot: the hourly checker moves it
+-- forward with a compare-and-set, so two instances never query (and alert) the same parcel twice.
+CREATE TABLE IF NOT EXISTS parcels (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    number      TEXT NOT NULL,
+    carrier     TEXT,
+    alias       TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'pending',
+    last_code   TEXT,
+    last_desc   TEXT,
+    last_time   TEXT,
+    next_check  TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+-- Anniversaries / D-days. year NULL = every year. status: active / done (one-off, passed) / deleted.
+CREATE TABLE IF NOT EXISTS ddays (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    title       TEXT NOT NULL,
+    month       INTEGER NOT NULL,
+    day         INTEGER NOT NULL,
+    year        INTEGER,
+    raw         TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'active',
+    created_at  TEXT NOT NULL
+);
+-- One row per D-day notice sent (occurrence date, days before): the primary key makes each send once-only.
+CREATE TABLE IF NOT EXISTS dday_sent (
+    dday_id     INTEGER NOT NULL,
+    occurrence  TEXT NOT NULL,
+    days_before INTEGER NOT NULL,
+    sent_at     TEXT NOT NULL,
+    PRIMARY KEY (dday_id, occurrence, days_before)
+);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- Which running instance owns the bot (polling, reminders, link summaries).
 -- During a Hub redeploy the old and new container share this DB for ~15 s.
@@ -192,6 +227,97 @@ class DB:
     def kv_set(self, key: str, value: str) -> None:
         with self._conn() as c:
             c.execute("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
+    # ----------------------------------------------------------- parcels
+
+    def add_parcel(
+        self, number: str, alias: str, carrier: Optional[str], next_check: Optional[datetime],
+        created: Optional[datetime] = None,
+    ) -> int:
+        now = utc_iso(created or datetime.now(timezone.utc))
+        with self._conn() as c:
+            return int(c.execute(
+                "INSERT INTO parcels (number, carrier, alias, status, next_check, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (number, carrier, alias, "active" if carrier else "pending",
+                 utc_iso(next_check) if next_check else None, now, now),
+            ).lastrowid)
+
+    def get_parcel(self, parcel_id: int) -> Optional[Row]:
+        with self._conn() as c:
+            return c.execute("SELECT * FROM parcels WHERE id = ?", (parcel_id,)).fetchone()
+
+    def tracked_parcels(self) -> List[Row]:
+        """pending + active, oldest first."""
+        with self._conn() as c:
+            return c.execute("SELECT * FROM parcels WHERE status IN ('pending', 'active') ORDER BY id").fetchall()
+
+    def find_tracked_parcel(self, number: str) -> Optional[Row]:
+        with self._conn() as c:
+            return c.execute(
+                "SELECT * FROM parcels WHERE number = ? AND status IN ('pending', 'active') ORDER BY id DESC", (number,)
+            ).fetchone()
+
+    def update_parcel(self, parcel_id: int, **fields: Any) -> None:
+        fields["updated_at"] = utc_iso(datetime.now(timezone.utc))
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        with self._conn() as c:
+            c.execute(f"UPDATE parcels SET {sets} WHERE id = ?", (*fields.values(), parcel_id))
+
+    def finish_parcel(self, parcel_id: int, status: str) -> bool:
+        """pending/active → status, once. False if it was already finished (by the other instance or a tap)."""
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE parcels SET status = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'active')",
+                (status, utc_iso(datetime.now(timezone.utc)), parcel_id),
+            )
+            return cur.rowcount == 1
+
+    def claim_parcel_check(self, parcel_id: int, expected: Optional[str], next_check: datetime) -> bool:
+        """Move next_check forward only if nobody else did since we read it."""
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE parcels SET next_check = ? WHERE id = ? AND status = 'active' AND next_check IS ?",
+                (utc_iso(next_check), parcel_id, expected),
+            )
+            return cur.rowcount == 1
+
+    # ------------------------------------------------------------ ddays
+
+    def add_dday(self, title: str, month: int, day: int, year: Optional[int], raw: str) -> int:
+        with self._conn() as c:
+            return int(c.execute(
+                "INSERT INTO ddays (title, month, day, year, raw, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (title, month, day, year, raw, utc_iso(datetime.now(timezone.utc))),
+            ).lastrowid)
+
+    def get_dday(self, dday_id: int) -> Optional[Row]:
+        with self._conn() as c:
+            return c.execute("SELECT * FROM ddays WHERE id = ?", (dday_id,)).fetchone()
+
+    def active_ddays(self) -> List[Row]:
+        with self._conn() as c:
+            return c.execute("SELECT * FROM ddays WHERE status = 'active' ORDER BY id").fetchall()
+
+    def update_dday(self, dday_id: int, **fields: Any) -> None:
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        with self._conn() as c:
+            c.execute(f"UPDATE ddays SET {sets} WHERE id = ?", (*fields.values(), dday_id))
+
+    def claim_dday_notice(self, dday_id: int, occurrence: str, days_before: int) -> bool:
+        with self._conn() as c:
+            cur = c.execute(
+                "INSERT OR IGNORE INTO dday_sent (dday_id, occurrence, days_before, sent_at) VALUES (?, ?, ?, ?)",
+                (dday_id, occurrence, days_before, utc_iso(datetime.now(timezone.utc))),
+            )
+            return cur.rowcount == 1
+
+    def release_dday_notice(self, dday_id: int, occurrence: str, days_before: int) -> None:
+        with self._conn() as c:
+            c.execute(
+                "DELETE FROM dday_sent WHERE dday_id = ? AND occurrence = ? AND days_before = ?",
+                (dday_id, occurrence, days_before),
+            )
 
     # ------------------------------------------------------------- reads
 

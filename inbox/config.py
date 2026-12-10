@@ -25,6 +25,9 @@ def _parse_time(raw: str) -> time:
     return time(int(h), int(m))
 
 
+TRACKER_CLOUD_URL = "https://apis.tracker.delivery/graphql"
+
+
 @dataclass(frozen=True)
 class Settings:
     bot_token: str
@@ -40,6 +43,16 @@ class Settings:
     api_token: str
     whisper_url: str = ""
     whisper_prompt: str = ""
+    tracker_url: str = ""          # tracker.delivery GraphQL (or a self-hosted delivery-tracker)
+    tracker_client_id: str = ""
+    tracker_client_secret: str = ""
+
+    @property
+    def tracker_enabled(self) -> bool:
+        """Cloud needs a key; a self-hosted TRACKER_URL may not."""
+        if not self.tracker_url:
+            return False
+        return bool(self.tracker_client_id and self.tracker_client_secret) or self.tracker_url != TRACKER_CLOUD_URL
 
     @property
     def llm_enabled(self) -> bool:
@@ -76,4 +89,7 @@ def load_settings() -> Settings:
         api_token=env("API_TOKEN", "").strip(),
         whisper_url=env("WHISPER_URL", "").strip().rstrip("/"),
         whisper_prompt=env("WHISPER_PROMPT", "").strip(),
+        tracker_url=(env("TRACKER_URL", "").strip() or TRACKER_CLOUD_URL),
+        tracker_client_id=env("TRACKER_CLIENT_ID", "").strip(),
+        tracker_client_secret=env("TRACKER_CLIENT_SECRET", "").strip(),
     )
