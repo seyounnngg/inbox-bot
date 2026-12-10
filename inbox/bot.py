@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
-from . import links, server_status, timeparse
+from . import graph, links, server_status, timeparse
 from .config import Settings
 from .db import DB, Row, from_iso
 from .fmt import fmt_due, recur_label
@@ -52,7 +52,8 @@ HELP = (
     "/s 검색어 — 검색\n"
     "/r 내용 — 리마인더로 저장\n"
     "/m 내용 — 메모로 저장\n"
-    "/server 서버 상태"
+    "/server 서버 상태\n"
+    "/graph 최근 24시간 그래프"
 )
 
 REMINDER_SCHEMA = {
@@ -377,6 +378,8 @@ class InboxBot:
             await (self.capture(arg, force="memo") if arg else self._send("예: /m 우유 사기"))
         elif cmd == "/server":
             await self._send(self.server_summary())
+        elif cmd == "/graph":
+            await self.send_graph()
         elif cmd in ("/del", "/read"):
             await self._set_status_command(cmd, arg)
         else:
@@ -586,6 +589,25 @@ class InboxBot:
             memory = self._server_state().get("containers") or {}
             problems, _ = server_status.evaluate(status, memory, now)
         return server_status.summary_text(status, problems, now, self.s.tz)
+
+    async def send_graph(self) -> None:
+        metrics = graph.load(self.s.metrics_path, self.now())
+        if metrics.error:
+            await self._send(metrics.error)
+            return
+        if self.tg is None or self.chat is None:
+            return
+        try:
+            png = await asyncio.to_thread(graph.render_png, metrics.data, self.s.tz)
+        except Exception:
+            log.exception("graph render failed")
+            await self._send("⚠️ 그래프를 그리지 못했어요.")
+            return
+        try:
+            await self.tg.send_photo(self.chat, png, graph.caption(metrics, self.s.tz))
+        except Exception as e:
+            log.error("sendPhoto failed: %s", e)  # TelegramError messages carry no URL
+            await self._send("⚠️ 그래프를 보내지 못했어요.")
 
     async def check_server(self) -> None:
         """Alert on ok→problem and problem→ok transitions only (state kept in the DB).

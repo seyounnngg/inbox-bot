@@ -419,3 +419,79 @@ def test_unattended_upgrades_nulls(tmp_path):
 def test_unattended_upgrades_old_format(tmp_path):
     text = summary_with_uu(tmp_path, {"last_run": "2026-12-08T06:37:07Z", "result": "nothing_to_do"})
     assert "자동 업데이트</b> 12/08 15:37 · 설치할 것 없음" in text
+
+
+# ------------------------------------------------------------- monitoring group
+
+MONITORING = ["grafana", "prometheus", "cadvisor", "node-exporter", "blackbox"]
+
+
+def with_monitoring(clock_now, skip=(), **overrides):
+    data = status(clock_now)
+    for name in MONITORING:
+        if name in skip:
+            continue
+        c = {"name": name, "app": None, "state": "running", "health": "healthy", "restart_count": 0,
+             "started_at": "2026-12-09T08:00:00Z"}
+        c.update(overrides.get(name, {}))
+        data["containers"].append(c)
+    return data
+
+
+def container_section(text):
+    return text.split("<b>컨테이너</b>")[1].split("\n\n")[0]
+
+
+def test_monitoring_all_fine_is_one_line(tmp_path):
+    bot, _, clock = setup(tmp_path)
+    write(bot, with_monitoring(clock.now))
+    sec = container_section(bot.server_summary())
+    assert sec.startswith(" 7/7 실행 중")
+    assert "🟢 모니터링 (5/5)" in sec
+    assert not any(n in sec for n in MONITORING)
+    assert sec.strip().splitlines()[-1] == "🟢 모니터링 (5/5)"  # after the others
+
+
+def test_monitoring_one_exited(tmp_path):
+    bot, _, clock = setup(tmp_path)
+    write(bot, with_monitoring(clock.now, grafana={"state": "exited"}))
+    sec = container_section(bot.server_summary())
+    assert " 6/7 실행 중" in sec
+    assert "🟡 모니터링 (4/5)" in sec and "🔴 grafana (exited)" in sec
+    assert "prometheus" not in sec
+
+
+def test_monitoring_one_unhealthy(tmp_path):
+    bot, _, clock = setup(tmp_path)
+    write(bot, with_monitoring(clock.now, cadvisor={"health": "unhealthy"}))
+    text = bot.server_summary()
+    sec = container_section(text)
+    assert "🟡 모니터링 (4/5)" in sec and "🔴 cadvisor (unhealthy)" in sec
+    assert " 7/7 실행 중" in sec
+
+
+def test_monitoring_one_missing(tmp_path):
+    bot, _, clock = setup(tmp_path)
+    write(bot, with_monitoring(clock.now, skip=("cadvisor",)))
+    sec = container_section(bot.server_summary())
+    assert "🟡 모니터링 (4/5)" in sec and "⚪ cadvisor (없음)" in sec
+    assert " 6/6 실행 중" in sec
+
+
+def test_no_monitoring_containers_keeps_old_output(tmp_path):
+    bot, _, clock = setup(tmp_path)
+    write(bot, status(clock.now))
+    sec = container_section(bot.server_summary())
+    assert "모니터링" not in sec
+    assert "🟢 ollama" in sec and "🟢 study.hgu.app" in sec
+
+
+def test_monitoring_containers_still_alert_individually(tmp_path):
+    bot, tg, clock = setup(tmp_path)
+    write(bot, with_monitoring(clock.now))
+    tick(bot)
+    for _ in range(2):
+        clock.now += timedelta(minutes=1)
+        write(bot, with_monitoring(clock.now, grafana={"state": "exited"}))
+        tick(bot)
+    assert any("grafana — exited 상태" in t for t in alerts(tg))

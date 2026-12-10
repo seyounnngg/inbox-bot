@@ -22,6 +22,8 @@ COLLECTOR_KEY = "collector"
 UNKNOWN = "모름"
 # Friendly names for containers, by container name or app. The domain, when known, goes in brackets.
 DISPLAY_NAMES = {"hub-backend-app": "Hub 서버", "hub-frontend-app": "Hub 화면"}
+# F1's docker compose project "monitoring": shown in /server as one line when all are fine.
+MONITORING = ("grafana", "prometheus", "cadvisor", "node-exporter", "blackbox")
 
 
 def parse_utc(value: Any) -> Optional[datetime]:
@@ -287,10 +289,13 @@ def summary_text(status: Status, problems: Dict[str, Problem], now: datetime, tz
     running = sum(1 for c in containers.values() if c.get("state") == "running")
     lines.append(f"\n<b>컨테이너</b> {running}/{len(containers)} 실행 중")
     for key, c in sorted(containers.items()):
+        if key in MONITORING:
+            continue
         state = c.get("state")
         icon = "🔴" if f"container:{key}" in problems else ("🟢" if state == "running" else "⚪")
         extra = "" if state == "running" else f" ({escape(str(state)) if state else UNKNOWN})"
         lines.append(f"{icon} {escape(display_name(key, c))}{extra}")
+    lines += monitoring_lines(containers, problems)
 
     backups = _dict(data.get("backups"))
     if backups:
@@ -320,6 +325,33 @@ def summary_text(status: Status, problems: Dict[str, Problem], now: datetime, tz
         shown = "; ".join(escape(str(e))[:80] for e in errors[:3])
         lines.append(f"\n⚠️ 수집 오류 {len(errors)}개: {shown}" + (" …" if len(errors) > 3 else ""))
     return "\n".join(lines)
+
+
+def monitoring_lines(containers: Dict[str, Dict[str, Any]], problems: Dict[str, Problem]) -> List[str]:
+    """The monitoring stack as one line ('🟢 모니터링 (5/5)'), plus a line for each one that
+    is not fine. Nothing when none of them is in the file (collectors from before the stack)."""
+    if not any(name in containers for name in MONITORING):
+        return []
+    ok = 0
+    bad: List[str] = []
+    for name in MONITORING:
+        c = containers.get(name)
+        if c is None:
+            bad.append(f"⚪ {escape(name)} (없음)")
+            continue
+        state = c.get("state")
+        if state == "running" and f"container:{name}" not in problems and c.get("health") != "unhealthy":
+            ok += 1
+            continue
+        if state != "running":
+            extra = f" ({escape(str(state)) if state else UNKNOWN})"
+        elif c.get("health") == "unhealthy":
+            extra = " (unhealthy)"
+        else:
+            extra = ""
+        bad.append(f"🔴 {escape(name)}{extra}")
+    head = f"{'🟢' if ok == len(MONITORING) else '🟡'} 모니터링 ({ok}/{len(MONITORING)})"
+    return [head] + bad
 
 
 UPGRADE_RESULTS = {"nothing_to_do": "설치할 것 없음", "installed": "설치함", "error": "오류", "failed": "실패"}

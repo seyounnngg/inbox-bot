@@ -10,6 +10,7 @@
 | 음성 메시지 | Whisper로 받아쓴 뒤 위와 같은 흐름. 확인 메시지에 받아쓴 원문 표시 |
 | 그 외 | 메모 |
 | `/server` | F1 서버 상태 요약. 이상이 생기거나 회복되면 한 번씩 알림 |
+| `/graph` | 최근 24시간 CPU·메모리·사이트 응답시간 그래프(PNG) |
 
 매일 아침 08:00에 오늘 일정과 안 읽은 링크를 브리핑해 줘요.
 
@@ -75,6 +76,7 @@ F1의 root 타이머가 1분마다 `/app/data/status.json`(schema 1)을 원자�
   - 값이 `null`인 항목은 "모름"으로 보여주고, 이상으로 치지 않아요.
   - 컨테이너에 `app` 필드가 있으면 컨테이너 이름 대신 그걸 보여줘요.
   - `hub-backend-app`은 "Hub 서버", `hub-frontend-app`은 "Hub 화면"으로 보여줘요. 컨테이너의 `app` 값(도메인, 여러 개면 `hgu.app, www.hgu.app`)을 괄호로 붙여요. 이름표는 `server_status.DISPLAY_NAMES`에 있어요.
+  - 모니터링 컨테이너 5개(`grafana`, `prometheus`, `cadvisor`, `node-exporter`, `blackbox`)는 모두 정상(running, 이상 없음, unhealthy 아님)이면 `🟢 모니터링 (5/5)` 한 줄로 보여줘요. 하나라도 이상하면 `🟡 모니터링 (n/5)` 아래에 이상한 것만 따로(`🔴 grafana (exited)`, `🔴 cadvisor (unhealthy)`, 목록에 없으면 `⚪ cadvisor (없음)`) 보여줘요. 위의 "n/m 실행 중"과 알림은 전과 같이 개별로 세요.
   - 자동 업데이트는 `unattended_upgrades.last_check`와 `last_installed` 객체(`at`, `result`, `packages`)로 "확인 12/08 15:37 · 설치할 것 없음 · 마지막 설치 12/04 15:11 (23개)"처럼 보여줘요. 개수는 `packages` 길이예요. `result` 코드는 한글로 바꿔요(`nothing_to_do` → 설치할 것 없음, `installed` → 설치함). 모르는 코드는 그대로 보여줘요. `timer_last`/`timer_next`는 쓰지 않아요. 위층의 `last_run`/`result`는 옛 형식일 때만 읽어요.
 - **이상 기준:**
   - 컨테이너가 running이 아님 / OOM으로 종료됨 / 재시작 횟수가 늘어남 (늘어난 뒤 10분 동안)
@@ -90,6 +92,15 @@ F1의 root 타이머가 1분마다 `/app/data/status.json`(schema 1)을 원자�
   - 상태 수집이 멈춘 동안에는 옛 데이터로 판단하지 않아요. 다른 항목의 상태는 그대로 두고 "상태 수집" 알림 하나만 보내요.
   - 쓰다 만 파일을 읽은 것으로 보이면(JSON 오류인데 최근에 수정됨) 그 회차만 건너뛰어요.
   - 파일이 처음부터 없으면 "상태 수집이 아직 설정되지 않았어요"라고만 보여주고 알림은 보내지 않아요.
+
+## 그래프 (`/graph`)
+F1 호스트의 `inbox-metrics.timer`가 5분마다 Prometheus에서 24시간치를 뽑아 `/app/data/metrics.json`(schema 1)을 원자적으로 덮어써요. 봇 컨테이너는 Prometheus에 직접 닿지 않고, 이 파일을 읽기만 해요.
+
+- PNG 1장, 위아래 3칸(CPU %, Memory %, 사이트별 Response (s)). 시간 축은 KST. 그림 안 글자는 영어(기본 글꼴에 한글이 없음), 한국어는 캡션에 있어요.
+- 데이터가 없는 구간(점 간격 > 2×`step_s`)은 선을 끊어요. `site_up`이 0인 점은 빨간 ×로 표시해요.
+- 캡션: 기간, 마지막 CPU·메모리·사이트별 응답(`latest`). `generated_at`이 15분 넘게 지나면 "수집 멈춤", `errors`가 있으면 짧게 붙여요.
+- 파일 없음 / 1MB 초과 / JSON 오류 / schema 다름 / 그릴 점이 없음(있으면 `errors` 이유)은 그림 대신 짧은 문구로 답해요.
+- matplotlib(Agg)은 `/graph`를 처음 쓸 때 불러오고, 렌더링은 `asyncio.to_thread`로 해요.
 - **재시작 횟수:** 컨테이너를 다시 만들면 0으로 돌아가요(Hub 재배포). 그래서 같은 컨테이너 이름에서 횟수가 늘었을 때만 이상으로 봐요. 재배포로 같은 `app`의 옛 컨테이너와 새 컨테이너가 같이 보이면, 가장 최근에 시작한 쪽만 봐요.
 
 ## 음성 메시지
@@ -120,7 +131,7 @@ Siri에게 "인박스"라고 말하고 받아쓰기로 바로 저장할 수 있�
 Safari에서 링크를 보낼 때는 공유 버튼 → 텔레그램 → 봇 채팅을 고르면 돼요.
 
 ## 명령어
-`/today` 오늘 남은 일정 · `/list` 예정된 알림 · `/memos` · `/links` · `/s 검색어` · `/r 내용` (리마인더로 저장) · `/m 내용` (메모로 저장) · `/server` 서버 상태 · `/del_12`, `/read_12` (목록에서 탭)
+`/today` 오늘 남은 일정 · `/list` 예정된 알림 · `/memos` · `/links` · `/s 검색어` · `/r 내용` (리마인더로 저장) · `/m 내용` (메모로 저장) · `/server` 서버 상태 · `/graph` 최근 24시간 그래프 · `/del_12`, `/read_12` (목록에서 탭)
 
 ## 로컬 실행
 

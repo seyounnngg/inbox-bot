@@ -53,6 +53,10 @@ class Settings:
     def status_path(self) -> str:
         return os.path.join(self.data_dir, "status.json")  # written by F1's root timer
 
+    @property
+    def metrics_path(self) -> str:
+        return os.path.join(self.data_dir, "metrics.json")  # written by F1's inbox-metrics.timer
+
 
 def load_settings() -> Settings:
     env = os.getenv

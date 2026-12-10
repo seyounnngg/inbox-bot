@@ -92,6 +92,23 @@ class Telegram:
             raise TelegramError("file too large")
         return resp.content
 
+    async def send_photo(self, chat_id: int, png: bytes, caption: str = "") -> Dict[str, Any]:
+        """Multipart sendPhoto (HTML caption). Errors carry no URL (it contains the token)."""
+        form = {"chat_id": str(chat_id), "caption": caption[:1024], "parse_mode": "HTML"}
+        try:
+            resp = await self._client.post(
+                f"{self._base}/sendPhoto", data=form, files={"photo": ("graph.png", png, "image/png")}, timeout=60
+            )
+        except httpx.HTTPError as e:
+            raise TelegramError(f"sendPhoto failed: {type(e).__name__}") from None
+        try:
+            data = resp.json()
+        except ValueError:
+            raise TelegramError(f"HTTP {resp.status_code}", resp.status_code) from None
+        if not data.get("ok"):
+            raise TelegramError(str(data.get("description", "unknown error")), data.get("error_code"))
+        return data["result"]
+
     async def answer_callback(self, callback_id: str, text: Optional[str] = None) -> None:
         await self.call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
 
