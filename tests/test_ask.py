@@ -303,3 +303,52 @@ def test_gemini_errors_raise_answer_error_without_the_key():
         asyncio.run(g.answer("s", [], "q"))
     except AnswerError as e:
         assert "ReadTimeout" in str(e)
+
+
+def test_pick_flash_model():
+    def m(name, methods=("generateContent",)):
+        return {"name": f"models/{name}", "supportedGenerationMethods": list(methods)}
+
+    models = [m("gemini-2.0-flash"), m("gemini-3.5-flash"), m("gemini-3.8-flash-preview"),
+              m("gemini-3.5-flash-lite"), m("gemini-3.8-flash-image"), m("gemini-3.5-flash-tts"),
+              m("gemini-3.5-pro"), m("text-embedding-004", ("embedContent",))]
+    assert ask.pick_flash_model(models) == "gemini-3.5-flash"  # stable beats a newer preview
+    assert ask.pick_flash_model(models + [m("gemini-flash-latest")]) == "gemini-flash-latest"
+    assert ask.pick_flash_model([m("gemini-3.8-flash-preview"), m("gemini-3.5-flash-preview")]) == "gemini-3.8-flash-preview"
+    assert ask.pick_flash_model([m("gemini-3.5-pro")]) is None
+
+
+def test_gemini_404_switches_model_once():
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        assert request.headers.get("x-goog-api-key") == "secret-key" and "secret-key" not in str(request.url)
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": [
+                {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]}]})
+        if request.url.path.endswith("/gemini-2.5-flash:generateContent"):
+            return httpx.Response(404, json={"error": {"status": "NOT_FOUND"}})
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+
+    g, _ = gemini_with(handler)
+    assert asyncio.run(g.answer("s", [], "q"))[0] == "ok"
+    assert g.model == "gemini-3.5-flash"
+    assert [c[0] for c in calls] == ["POST", "GET", "POST"]
+    asyncio.run(g.answer("s", [], "q2"))
+    assert [c[0] for c in calls][3:] == ["POST"]  # no more lookups
+
+
+def test_gemini_404_without_replacement_raises():
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": []})
+        return httpx.Response(404)
+
+    g, _ = gemini_with(handler)
+    try:
+        asyncio.run(g.answer("s", [], "q"))
+    except AnswerError as e:
+        assert "404" in str(e)
+    else:
+        raise AssertionError("expected AnswerError")

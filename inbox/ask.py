@@ -7,12 +7,15 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from html import escape
+import logging
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
+log = logging.getLogger(__name__)
+
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-flash-latest"  # Google's alias for the current Flash model
 DEFAULT_LOCAL_MODEL = "qwen3.5:9b"
 MAX_LINES = 8
 MAX_SOURCES = 2
@@ -27,6 +30,8 @@ _VOICE_RE = re.compile(r"^\s*질문(?=$|[\s,.:!?·~…])[\s,.:!?·~…]*")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 _BULLET_RE = re.compile(r"^(?:[*\-+•·]\s+)")
 _HEADING_RE = re.compile(r"^#{1,6}\s*")
+# Model names that are not plain text chat models.
+_SKIP_MODEL_WORDS = ("lite", "image", "tts", "live", "audio", "embedding", "native", "computer", "exp", "robotics")
 
 
 class AnswerError(Exception):
@@ -95,14 +100,53 @@ def render(answer: str, sources: Sequence[Source] = (), local: bool = False, tra
     return "\n\n".join(parts)
 
 
+def pick_flash_model(models: Sequence[Dict[str, Any]]) -> Optional[str]:
+    """From a ListModels response, the newest Flash text model that supports generateContent.
+    Prefers the 'gemini-flash-latest' alias, then stable over preview, then the highest version."""
+    names = []
+    for m in models:
+        name = str(m.get("name", "")).removeprefix("models/")
+        if "generateContent" not in (m.get("supportedGenerationMethods") or []):
+            continue
+        if not name.startswith("gemini") or "flash" not in name or any(w in name for w in _SKIP_MODEL_WORDS):
+            continue
+        names.append(name)
+    if not names:
+        return None
+    if "gemini-flash-latest" in names:
+        return "gemini-flash-latest"
+
+    def rank(name: str):
+        version = tuple(int(x) for x in re.findall(r"\d+", name.split("-flash")[0]))
+        return ("preview" not in name, version, -len(name))
+
+    return max(names, key=rank)
+
+
 class Gemini:
-    """generateContent with the google_search tool. The key travels in a header, never in the URL."""
+    """generateContent with the google_search tool. The key travels in a header, never in the URL.
+
+    Google retires model names; on a 404 the client asks ListModels for the current Flash model once
+    and keeps using it until the process restarts."""
 
     def __init__(self, api_key: str, model: str, client: httpx.AsyncClient, timeout: float = 40.0) -> None:
         self._key = api_key
         self.model = model
         self._client = client
         self.timeout = timeout
+        self._rediscovered = False
+
+    async def _discover(self) -> Optional[str]:
+        try:
+            resp = await self._client.get(
+                f"{GEMINI_BASE}/models", params={"pageSize": 1000},
+                headers={"x-goog-api-key": self._key}, timeout=self.timeout,
+            )
+            if resp.status_code != 200:
+                return None
+            return pick_flash_model(resp.json().get("models") or [])
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return None
 
     async def answer(self, system: str, history: Sequence[Turn], question: str) -> Tuple[str, List[Source]]:
         contents: List[Dict[str, Any]] = []
@@ -115,15 +159,14 @@ class Gemini:
             "contents": contents,
             "tools": [{"google_search": {}}],
         }
-        try:
-            resp = await self._client.post(
-                f"{GEMINI_BASE}/models/{self.model}:generateContent",
-                json=payload,
-                headers={"x-goog-api-key": self._key},
-                timeout=self.timeout,
-            )
-        except httpx.HTTPError as e:
-            raise AnswerError(f"gemini {type(e).__name__}") from None
+        resp = await self._generate(payload)
+        if resp.status_code == 404 and not self._rediscovered:
+            self._rediscovered = True
+            found = await self._discover()
+            if found and found != self.model:
+                log.warning("gemini model %s not found; switching to %s", self.model, found)
+                self.model = found
+                resp = await self._generate(payload)
         if resp.status_code != 200:
             raise AnswerError(f"gemini HTTP {resp.status_code}")  # 429 = quota / rate limit
         try:
@@ -136,6 +179,17 @@ class Gemini:
         if not text:
             raise AnswerError(f"gemini: empty answer ({cand.get('finishReason')})")
         return text, grounding_sources(cand)
+
+    async def _generate(self, payload: Dict[str, Any]) -> httpx.Response:
+        try:
+            return await self._client.post(
+                f"{GEMINI_BASE}/models/{self.model}:generateContent",
+                json=payload,
+                headers={"x-goog-api-key": self._key},
+                timeout=self.timeout,
+            )
+        except httpx.HTTPError as e:
+            raise AnswerError(f"gemini {type(e).__name__}") from None
 
 
 def grounding_sources(candidate: Dict[str, Any], limit: int = MAX_SOURCES) -> List[Source]:

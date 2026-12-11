@@ -47,7 +47,7 @@ class Settings:
     tracker_client_id: str = ""
     tracker_client_secret: str = ""
     gemini_api_key: str = ""       # question answering (GEMINI_API_KEY); empty → local model only
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-flash-latest"
     ask_local_model: str = "qwen3.5:9b"  # fallback on OLLAMA_URL when Gemini fails or hits its quota
 
     @property
@@ -96,6 +96,6 @@ def load_settings() -> Settings:
         tracker_client_id=env("TRACKER_CLIENT_ID", "").strip(),
         tracker_client_secret=env("TRACKER_CLIENT_SECRET", "").strip(),
         gemini_api_key=env("GEMINI_API_KEY", "").strip(),
-        gemini_model=env("GEMINI_MODEL", "").strip() or "gemini-2.5-flash",
+        gemini_model=env("GEMINI_MODEL", "").strip() or "gemini-flash-latest",
         ask_local_model=env("ASK_LOCAL_MODEL", "").strip() or "qwen3.5:9b",
     )
