@@ -352,3 +352,12 @@ def test_gemini_404_without_replacement_raises():
         assert "404" in str(e)
     else:
         raise AssertionError("expected AnswerError")
+
+
+def test_gemini_error_message_is_logged_detail():
+    body = {"error": {"status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0"}}
+    g, _ = gemini_with(lambda request: httpx.Response(429, json=body))
+    try:
+        asyncio.run(g.answer("s", [], "q"))
+    except AnswerError as e:
+        assert "429" in str(e) and "RESOURCE_EXHAUSTED" in str(e) and "limit: 0" in str(e) and "gemini-2.5-flash" in str(e)

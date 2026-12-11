@@ -168,7 +168,7 @@ class Gemini:
                 self.model = found
                 resp = await self._generate(payload)
         if resp.status_code != 200:
-            raise AnswerError(f"gemini HTTP {resp.status_code}")  # 429 = quota / rate limit
+            raise AnswerError(f"gemini HTTP {resp.status_code} ({self.model}): {_error_detail(resp)}")  # 429 = quota
         try:
             data = resp.json()
             cand = data["candidates"][0]
@@ -190,6 +190,17 @@ class Gemini:
             )
         except httpx.HTTPError as e:
             raise AnswerError(f"gemini {type(e).__name__}") from None
+
+
+def _error_detail(resp: httpx.Response, limit: int = 300) -> str:
+    """Google's error status + message (which quota, which model) for the log. Never contains the key."""
+    try:
+        err = resp.json().get("error") or {}
+        detail = f"{err.get('status', '')} {err.get('message', '')}".strip()
+    except (ValueError, AttributeError):
+        detail = ""
+    detail = " ".join(detail.split())
+    return detail[:limit] or "-"
 
 
 def grounding_sources(candidate: Dict[str, Any], limit: int = MAX_SOURCES) -> List[Source]:
