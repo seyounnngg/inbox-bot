@@ -10,10 +10,11 @@ from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
-from . import dday, graph, links, parcels, server_status, timeparse
+from . import ask, dday, graph, links, parcels, server_status, timeparse
 from .config import Settings
 from .db import DB, Row, from_iso, utc_iso as utc
 from .fmt import fmt_due, recur_label
+from .ask import AnswerError, Gemini
 from .llm import LLM
 from .parcels import Tracker, TrackerAuthError, TrackerError
 from .telegram import Buttons, Telegram, TelegramError
@@ -42,6 +43,11 @@ PARCEL_LOOP_SECONDS = 60
 PARCEL_FAIL_ALERT = timedelta(hours=24)  # nothing but lookup failures this long → tell the user once
 TRACKER_AUTH_ALERT_KEY = "tracker_auth_alert"
 VOICE_FAILED = "🎤 음성 인식을 못 했어요. 글로 보내 주세요."
+ASK_CONTEXT_WINDOW = timedelta(minutes=10)  # a follow-up within this gap carries the previous Q&As
+ASK_CONTEXT_TURNS = 3
+ASK_LOCAL_TIMEOUT = 240.0                   # 9B model on F1's CPU
+TYPING_EVERY = 4.0                          # Telegram shows "typing…" for ~5 s per call
+ASK_EXAMPLE = "예: <code>? 도쿄 12월 평균 기온</code> 또는 <code>/ask 도쿄 12월 평균 기온</code>"
 
 HELP = (
     "<b>📥 인박스</b>\n"
@@ -50,7 +56,8 @@ HELP = (
     "• <code>매주 월요일 8시 분리수거</code> → 반복 알림\n"
     "• 링크 → 저장 + 요약\n"
     "• 음성 메시지 → 받아써서 위와 같이\n"
-    "• 그 외 → 메모\n\n"
+    "• 그 외 → 메모\n"
+    "• <code>? 질문</code> 또는 음성 \"질문 …\" → AI 답변\n\n"
     "/today 오늘 남은 일정\n"
     "/list 예정된 알림\n"
     "/memos 최근 메모\n"
@@ -62,7 +69,9 @@ HELP = (
     "/track 송장번호 [별칭] — 택배 추적 (또는 <code>택배 1234… 키보드</code>)\n"
     "/parcels 추적 중인 택배\n"
     "/dday 다가오는 기념일 (등록: <code>12/25 크리스마스 D-day</code>, <code>매년 3/14 엄마 생일</code>)\n"
-    "/graph 최근 24시간 그래프"
+    "/graph 최근 24시간 그래프\n"
+    "/ask 질문 — AI 답변 (웹 검색)\n"
+    "/history 최근 질문 10개"
 )
 
 REMINDER_SCHEMA = {
@@ -96,6 +105,8 @@ class InboxBot:
         clock: Optional[Callable[[], datetime]] = None,
         whisper: Optional[Whisper] = None,
         tracker: Optional[Tracker] = None,
+        gemini: Optional[Gemini] = None,
+        ask_llm: Optional[LLM] = None,
     ) -> None:
         self.s = settings
         self.db = db
@@ -105,6 +116,8 @@ class InboxBot:
         self._clock = clock
         self.whisper = whisper
         self.tracker = tracker
+        self.gemini = gemini      # question answering, first choice (Google Search grounding)
+        self.ask_llm = ask_llm    # local fallback (Ollama, ASK_LOCAL_MODEL)
         # Lease identity. During a Hub redeploy two containers share the DB for ~15 s;
         # only the lease holder polls Telegram, sends reminders and summarises links.
         self.instance_id = uuid.uuid4().hex
@@ -236,6 +249,10 @@ class InboxBot:
             return
         if text.startswith("/"):
             await self.on_command(text)
+            return
+        question = ask.text_question(text)
+        if question is not None:
+            await self.ask(question)
         else:
             await self.capture(text)
 
@@ -268,7 +285,103 @@ class InboxBot:
             log.warning("whisper failed: %s", e)
             await self._send(VOICE_FAILED)
             return
-        await self.capture(text, transcript=text)
+        question = ask.voice_question(text)
+        if question is not None:
+            await self.ask(question, transcript=text)
+        else:
+            await self.capture(text, transcript=text)
+
+    # ---------------------------------------------------------- questions
+
+    async def ask(self, question: str, transcript: Optional[str] = None) -> None:
+        """Answer with Gemini (+ Google Search); on any failure fall back to the local model."""
+        if not question:
+            await self._send("질문 내용을 같이 보내 주세요. " + ASK_EXAMPLE)
+            return
+        if self.gemini is None and self.ask_llm is None:
+            await self._send("질문 답변이 설정되지 않았어요 (GEMINI_API_KEY 또는 OLLAMA_URL).")
+            return
+        assert self.chat is not None
+        now = self.now()
+        history = self.qa_context(now)
+        await self._typing_once()  # shows at once; the loop repeats it while the answer is slow
+        typing = asyncio.create_task(self._keep_typing())
+        try:
+            result = await self._answer(question, history, now)
+        finally:
+            typing.cancel()
+        if result is None:
+            await self._send("답변을 못 했어요. 잠시 뒤에 다시 물어봐 주세요.")
+            return
+        answer, sources, source = result
+        self.db.add_qa(self.chat, question, answer, source, json.dumps(sources, ensure_ascii=False), self.now())
+        await self._send(ask.render(answer, sources, local=source == "local", transcript=transcript))
+
+    async def _answer(self, question: str, history: List[ask.Turn], now: datetime):
+        if self.gemini is not None:
+            try:
+                text, sources = await self.gemini.answer(ask.system_prompt(now, local=False), history, question)
+                answer = ask.clean_answer(text)
+                if answer:
+                    return answer, sources, "gemini"
+            except AnswerError as e:
+                log.warning("gemini failed, using the local model: %s", e)
+            except Exception as e:
+                log.warning("gemini failed, using the local model: %r", type(e).__name__)
+        if self.ask_llm is not None:
+            messages = [{"role": "system", "content": ask.system_prompt(now, local=True)}]
+            for q, a in history:
+                messages += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+            messages.append({"role": "user", "content": question})
+            try:
+                answer = ask.clean_answer(await self.ask_llm.chat_messages(messages, timeout=ASK_LOCAL_TIMEOUT))
+            except Exception as e:
+                log.warning("local answer failed: %r", e)
+                return None
+            if answer:
+                return answer, [], "local"
+        return None
+
+    def qa_context(self, now: datetime) -> List[ask.Turn]:
+        """Previous Q&As (oldest first) when this question follows them within 10 minutes each."""
+        assert self.chat is not None
+        turns: List[ask.Turn] = []
+        later = now
+        for r in self.db.recent_qa(self.chat, ASK_CONTEXT_TURNS):
+            at = from_iso(r["created_at"])
+            if later - at > ASK_CONTEXT_WINDOW:
+                break
+            turns.append((r["question"], r["answer"]))
+            later = at
+        return turns[::-1]
+
+    async def _keep_typing(self) -> None:
+        if self.tg is None or self.chat is None:
+            return
+        while True:
+            await asyncio.sleep(TYPING_EVERY)
+            await self._typing_once()
+
+    async def _typing_once(self) -> None:
+        if self.tg is None or self.chat is None:
+            return
+        try:
+            await self.tg.typing(self.chat)
+        except Exception:
+            pass
+
+    def qa_history(self) -> str:
+        assert self.chat is not None
+        rows = self.db.recent_qa(self.chat, 10)
+        if not rows:
+            return "아직 질문 기록이 없어요. " + ASK_EXAMPLE
+        lines = ["<b>💬 최근 질문</b>"]
+        for r in rows:
+            d = self.local(r["created_at"])
+            mark = " 🏠" if r["source"] == "local" else ""
+            first = r["answer"].split("\n", 1)[0]
+            lines.append(f"\n{d.month}/{d.day} {d:%H:%M}{mark} <b>{escape(_short(r['question'], 60))}</b>\n→ {escape(_short(first, 90))}")
+        return "\n".join(lines)
 
     async def capture(self, text: str, force: Optional[str] = None, transcript: Optional[str] = None) -> str:
         """Save a message as link / reminder / memo. Returns a one-line plain-text receipt.
@@ -399,6 +512,10 @@ class InboxBot:
             await (self.capture(arg, force="memo") if arg else self._send("예: /m 우유 사기"))
         elif cmd == "/server":
             await self._send(self.server_summary())
+        elif cmd == "/ask":
+            await self.ask(arg)
+        elif cmd == "/history":
+            await self._send(self.qa_history())
         elif cmd == "/graph":
             await self.send_graph()
         elif cmd == "/track":

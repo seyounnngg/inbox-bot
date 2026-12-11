@@ -41,5 +41,9 @@ class LLM:
         content = await self._chat([{"role": "system", "content": system}, {"role": "user", "content": user}], schema, timeout)
         return json.loads(content)
 
+    async def chat_messages(self, messages: List[Dict[str, str]], timeout: float = 300.0) -> str:
+        """Free-form chat (system/user/assistant turns)."""
+        return await self._chat(messages, None, timeout)
+
     async def chat_text(self, system: str, user: str, timeout: float = 300.0) -> str:
         return await self._chat([{"role": "system", "content": system}, {"role": "user", "content": user}], None, timeout)

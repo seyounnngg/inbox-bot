@@ -13,6 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from . import web
+from .ask import Gemini
 from .bot import InboxBot
 from .config import load_dotenv, load_settings
 from .db import DB
@@ -49,7 +50,9 @@ def create_app() -> FastAPI:
             Tracker(settings.tracker_url, client, settings.tracker_client_id, settings.tracker_client_secret)
             if settings.tracker_enabled else None
         )
-        bot = InboxBot(settings, db, tg, llm, client, whisper=whisper, tracker=tracker)
+        gemini = Gemini(settings.gemini_api_key, settings.gemini_model, client) if settings.gemini_api_key else None
+        ask_llm = LLM(settings.ollama_url, settings.ask_local_model, client, lock=cpu) if settings.ollama_url else None
+        bot = InboxBot(settings, db, tg, llm, client, whisper=whisper, tracker=tracker, gemini=gemini, ask_llm=ask_llm)
         app.state.bot = bot
 
         tasks = bot.start() if tg else []
@@ -60,9 +63,10 @@ def create_app() -> FastAPI:
         if settings.api_token and not api_enabled:
             log.warning("API_TOKEN 이 %d자보다 짧아 /api/capture 를 껐습니다 (openssl rand -hex 32)", MIN_API_TOKEN_LENGTH)
         log.info(
-            "inbox started (instance=%s, tz=%s, llm=%s, whisper=%s, tracker=%s, api=%s, db=%s)",
+            "inbox started (instance=%s, tz=%s, llm=%s, whisper=%s, tracker=%s, ask=%s, api=%s, db=%s)",
             bot.instance_id[:8], settings.tz.key, "on" if llm else "off", "on" if whisper else "off",
             "on" if tracker else "off",
+            "+".join(x for x, on in (("gemini", gemini), ("local", ask_llm)) if on) or "off",
             "on" if api_enabled else "off", settings.db_path,
         )
         try:
@@ -86,6 +90,7 @@ def create_app() -> FastAPI:
                 "chat_configured": settings.allowed_chat_id is not None,
                 "llm": bot.llm is not None,
                 "whisper": bot.whisper is not None,
+                "ask": {"gemini": bot.gemini is not None, "local": bot.ask_llm is not None},
                 "status_file": os.path.exists(settings.status_path),
                 "leader": bot.is_leader,
                 "instance": bot.instance_id[:8],

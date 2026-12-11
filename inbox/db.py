@@ -61,6 +61,18 @@ CREATE TABLE IF NOT EXISTS dday_sent (
     sent_at     TEXT NOT NULL,
     PRIMARY KEY (dday_id, occurrence, days_before)
 );
+-- Questions answered by /ask (or "? …"). Kept apart from items so memos/search are unaffected.
+-- source: gemini / local. sources: JSON list of [title, uri].
+CREATE TABLE IF NOT EXISTS qa (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id     INTEGER NOT NULL,
+    question    TEXT NOT NULL,
+    answer      TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    sources     TEXT NOT NULL DEFAULT '[]',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_qa_chat_created ON qa (chat_id, created_at);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- Which running instance owns the bot (polling, reminders, link summaries).
 -- During a Hub redeploy the old and new container share this DB for ~15 s.
@@ -112,6 +124,20 @@ class DB:
             conn.close()
 
     # ------------------------------------------------------------ writes
+
+    def add_qa(self, chat_id: int, question: str, answer: str, source: str, sources: str, at: datetime) -> int:
+        with self._conn() as c:
+            return int(c.execute(
+                "INSERT INTO qa (chat_id, question, answer, source, sources, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (chat_id, question, answer, source, sources, utc_iso(at)),
+            ).lastrowid)
+
+    def recent_qa(self, chat_id: int, limit: int = 10) -> List[Row]:
+        """Newest first."""
+        with self._conn() as c:
+            return c.execute(
+                "SELECT * FROM qa WHERE chat_id = ? ORDER BY created_at DESC, id DESC LIMIT ?", (chat_id, limit)
+            ).fetchall()
 
     def _insert(self, **fields: Any) -> int:
         now = utc_iso(datetime.now(timezone.utc))
