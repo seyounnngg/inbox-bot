@@ -50,7 +50,7 @@ def create_app() -> FastAPI:
             Tracker(settings.tracker_url, client, settings.tracker_client_id, settings.tracker_client_secret)
             if settings.tracker_enabled else None
         )
-        gemini = Gemini(settings.gemini_api_key, settings.gemini_model, client) if settings.gemini_api_key else None
+        gemini = Gemini(settings.gemini_api_keys, settings.gemini_models, client) if settings.gemini_api_keys else None
         ask_llm = LLM(settings.ollama_url, settings.ask_local_model, client, lock=cpu) if settings.ollama_url else None
         bot = InboxBot(settings, db, tg, llm, client, whisper=whisper, tracker=tracker, gemini=gemini, ask_llm=ask_llm)
         app.state.bot = bot
@@ -90,7 +90,7 @@ def create_app() -> FastAPI:
                 "chat_configured": settings.allowed_chat_id is not None,
                 "llm": bot.llm is not None,
                 "whisper": bot.whisper is not None,
-                "ask": {"gemini": bot.gemini is not None, "local": bot.ask_llm is not None},
+                "ask": {"gemini_keys": bot.gemini.key_count if bot.gemini else 0, "local": bot.ask_llm is not None},
                 "status_file": os.path.exists(settings.status_path),
                 "leader": bot.is_leader,
                 "instance": bot.instance_id[:8],

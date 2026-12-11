@@ -315,15 +315,20 @@ class InboxBot:
             return
         answer, sources, source = result
         self.db.add_qa(self.chat, question, answer, source, json.dumps(sources, ensure_ascii=False), self.now())
-        await self._send(ask.render(answer, sources, local=source == "local", transcript=transcript))
+        await self._send(ask.render(
+            answer, sources, local=source == "local", transcript=transcript, searched=source == "gemini",
+        ))
 
     async def _answer(self, question: str, history: List[ask.Turn], now: datetime):
         if self.gemini is not None:
             try:
-                text, sources = await self.gemini.answer(ask.system_prompt(now, local=False), history, question)
+                text, sources, searched = await self.gemini.answer(
+                    ask.system_prompt(now, local=False), history, question,
+                    offline_system=ask.system_prompt(now, local=True),
+                )
                 answer = ask.clean_answer(text)
                 if answer:
-                    return answer, sources, "gemini"
+                    return answer, sources, "gemini" if searched else "gemini-nosearch"
             except AnswerError as e:
                 log.warning("gemini failed, using the local model: %s", e)
             except Exception as e:

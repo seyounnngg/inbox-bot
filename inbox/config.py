@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from datetime import time
-from typing import Optional
+from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
 
@@ -23,6 +23,10 @@ def load_dotenv(path: str = ".env") -> None:
 def _parse_time(raw: str) -> time:
     h, m = raw.strip().split(":")
     return time(int(h), int(m))
+
+
+def _csv(raw: str) -> Tuple[str, ...]:
+    return tuple(x.strip() for x in raw.split(",") if x.strip())
 
 
 TRACKER_CLOUD_URL = "https://apis.tracker.delivery/graphql"
@@ -46,8 +50,8 @@ class Settings:
     tracker_url: str = ""          # tracker.delivery GraphQL (or a self-hosted delivery-tracker)
     tracker_client_id: str = ""
     tracker_client_secret: str = ""
-    gemini_api_key: str = ""       # question answering (GEMINI_API_KEY); empty → local model only
-    gemini_model: str = "gemini-flash-latest"
+    gemini_api_keys: Tuple[str, ...] = ()  # GEMINI_API_KEY, GEMINI_API_KEY_2…_9; empty → local model only
+    gemini_models: Tuple[str, ...] = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
     ask_local_model: str = "qwen3.5:9b"  # fallback on OLLAMA_URL when Gemini fails or hits its quota
 
     @property
@@ -95,7 +99,9 @@ def load_settings() -> Settings:
         tracker_url=(env("TRACKER_URL", "").strip() or TRACKER_CLOUD_URL),
         tracker_client_id=env("TRACKER_CLIENT_ID", "").strip(),
         tracker_client_secret=env("TRACKER_CLIENT_SECRET", "").strip(),
-        gemini_api_key=env("GEMINI_API_KEY", "").strip(),
-        gemini_model=env("GEMINI_MODEL", "").strip() or "gemini-flash-latest",
+        gemini_api_keys=tuple(
+            k for k in (env(n, "").strip() for n in ["GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{i}" for i in range(2, 10)]) if k
+        ),
+        gemini_models=_csv(env("GEMINI_MODELS", "") or env("GEMINI_MODEL", "")) or ("gemini-3.8-flash", "gemini-3.5-flash-lite"),
         ask_local_model=env("ASK_LOCAL_MODEL", "").strip() or "qwen3.5:9b",
     )

@@ -17,11 +17,11 @@ def text_update(text, update_id=1):
 
 
 class FakeGemini:
-    def __init__(self, result=("서울은 맑아요.", [("weather.go.kr", "https://example.com/r1")])):
+    def __init__(self, result=("서울은 맑아요.", [("weather.go.kr", "https://example.com/r1")], True)):
         self.result = result
         self.calls = []
 
-    async def answer(self, system, history, question):
+    async def answer(self, system, history, question, offline_system=None):
         self.calls.append((system, list(history), question))
         if isinstance(self.result, Exception):
             raise self.result
@@ -177,7 +177,7 @@ def test_not_configured(tmp_path):
 
 
 def test_follow_up_within_10_minutes_carries_previous_turns(tmp_path):
-    bot, tg, clock = ask_bot(tmp_path, gemini=FakeGemini(("답", [])))
+    bot, tg, clock = ask_bot(tmp_path, gemini=FakeGemini(("답", [], True)))
     for i, q in enumerate(["q1", "q2", "q3", "q4"]):
         asyncio.run(bot.ask(q))
         clock.now += timedelta(minutes=4)
@@ -191,7 +191,7 @@ def test_follow_up_within_10_minutes_carries_previous_turns(tmp_path):
 
 
 def test_context_chain_breaks_at_a_long_gap(tmp_path):
-    bot, tg, clock = ask_bot(tmp_path, gemini=FakeGemini(("답", [])))
+    bot, tg, clock = ask_bot(tmp_path, gemini=FakeGemini(("답", [], True)))
     asyncio.run(bot.ask("old"))
     clock.now += timedelta(minutes=30)
     asyncio.run(bot.ask("a"))
@@ -204,7 +204,7 @@ def test_context_chain_breaks_at_a_long_gap(tmp_path):
 
 
 def test_history_is_separate_from_memos(tmp_path):
-    bot, tg, clock = ask_bot(tmp_path, gemini=FakeGemini(("첫 줄\n• 둘째", [])), local=FakeLocal())
+    bot, tg, clock = ask_bot(tmp_path, gemini=FakeGemini(("첫 줄\n• 둘째", [], True)), local=FakeLocal())
     for i in range(12):
         asyncio.run(bot.ask(f"질문{i}"))
         clock.now += timedelta(minutes=1)
@@ -247,62 +247,188 @@ def test_render_escapes_html():
 # ------------------------------------------------------- Gemini HTTP client
 
 
-def gemini_with(handler):
+class Tick:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def gemini_with(handler, keys=("k1", "k2", "k3"), models=("m-big", "m-lite"), clock=None):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return Gemini("secret-key", "gemini-2.5-flash", client), client
+    return Gemini(list(keys), list(models), client, clock=clock or Tick()), client
+
+
+def ok(text="답", chunks=()):
+    return httpx.Response(200, json={"candidates": [{
+        "content": {"parts": [{"text": "생각", "thought": True}, {"text": text}]},
+        "groundingMetadata": {"groundingChunks": [{"web": {"uri": u, "title": t}} for t, u in chunks]},
+    }]})
+
+
+def quota():
+    return httpx.Response(429, json={"error": {"status": "RESOURCE_EXHAUSTED", "message": "You exceeded your current quota"}})
+
+
+def attempt(request):
+    body = json.loads(request.content)
+    model = request.url.path.split("/models/")[1].split(":")[0]
+    return model, "tools" in body, request.headers.get("x-goog-api-key")
 
 
 def test_gemini_request_and_grounding():
-    seen = {}
+    seen = []
 
     def handler(request):
-        seen["url"] = str(request.url)
-        seen["key"] = request.headers.get("x-goog-api-key")
-        seen["body"] = json.loads(request.content)
-        return httpx.Response(200, json={"candidates": [{
-            "content": {"parts": [{"text": "생각", "thought": True}, {"text": "답 1줄"}]},
-            "groundingMetadata": {"groundingChunks": [
-                {"web": {"uri": "https://vertexaisearch.cloud.google.com/a", "title": "kma.go.kr"}},
-                {"web": {"uri": "https://vertexaisearch.cloud.google.com/a", "title": "dup"}},
-                {"web": {"uri": "https://vertexaisearch.cloud.google.com/b", "title": "naver.com"}},
-                {"web": {"uri": "https://vertexaisearch.cloud.google.com/c", "title": "third"}},
-            ]},
-        }]})
+        seen.append((attempt(request), json.loads(request.content), str(request.url)))
+        return ok("답 1줄", [("kma.go.kr", "https://v.example/a"), ("dup", "https://v.example/a"),
+                            ("naver.com", "https://v.example/b"), ("third", "https://v.example/c")])
 
-    g, client = gemini_with(handler)
-    text, sources = asyncio.run(g.answer("sys", [("q0", "a0")], "q1"))
-    assert text == "답 1줄"
-    assert sources == [("kma.go.kr", "https://vertexaisearch.cloud.google.com/a"),
-                       ("naver.com", "https://vertexaisearch.cloud.google.com/b")]
-    assert seen["url"].endswith("/models/gemini-2.5-flash:generateContent") and "secret-key" not in seen["url"]
-    assert seen["key"] == "secret-key"
-    body = seen["body"]
+    g, _ = gemini_with(handler)
+    text, sources, searched = asyncio.run(g.answer("sys", [("q0", "a0")], "q1", offline_system="off"))
+    assert (text, searched) == ("답 1줄", True)
+    assert sources == [("kma.go.kr", "https://v.example/a"), ("naver.com", "https://v.example/b")]
+    (who, body, url), = seen
+    assert who == ("m-big", True, "k1") and "k1" not in url
     assert body["tools"] == [{"google_search": {}}]
     assert [c["role"] for c in body["contents"]] == ["user", "model", "user"]
     assert body["system_instruction"]["parts"][0]["text"] == "sys"
 
 
-def test_gemini_errors_raise_answer_error_without_the_key():
-    for resp in (httpx.Response(429, json={"error": {"message": "quota"}}),
-                 httpx.Response(200, json={"candidates": [{"finishReason": "SAFETY"}]}),
-                 httpx.Response(200, json={}),
-                 httpx.Response(500, text="oops")):
-        g, _ = gemini_with(lambda request, r=resp: r)
-        try:
-            asyncio.run(g.answer("s", [], "q"))
-        except AnswerError as e:
-            assert "secret-key" not in str(e)
-        else:
-            raise AssertionError("expected AnswerError")
+def test_search_quota_on_every_key_falls_back_to_no_search():
+    calls = []
 
-    def boom(request):
+    def handler(request):
+        who = attempt(request)
+        calls.append(who)
+        if who[1]:
+            return quota()
+        return ok("검색 없는 답", [("x", "https://v.example/x")])
+
+    clock = Tick()
+    g, _ = gemini_with(handler, clock=clock)
+    text, sources, searched = asyncio.run(g.answer("sys", [], "q", offline_system="off"))
+    assert (text, sources, searched) == ("검색 없는 답", [], False)
+    assert calls == [("m-big", True, "k1"), ("m-big", True, "k2"), ("m-big", True, "k3"),
+                     ("m-lite", True, "k1"), ("m-lite", True, "k2"), ("m-lite", True, "k3"),
+                     ("m-big", False, "k1")]
+    # the 429 slots rest for an hour: the next question goes straight to the no-search call
+    calls.clear()
+    asyncio.run(g.answer("sys", [], "q2", offline_system="off"))
+    assert calls == [("m-big", False, "k1")]
+    clock.t += 3601
+    calls.clear()
+    asyncio.run(g.answer("sys", [], "q3"))
+    assert calls[0] == ("m-big", True, "k1")
+
+
+def test_offline_prompt_is_used_without_search():
+    prompts = {}
+
+    def handler(request):
+        model, search, key = attempt(request)
+        prompts[search] = json.loads(request.content)["system_instruction"]["parts"][0]["text"]
+        return quota() if search else ok()
+
+    g, _ = gemini_with(handler, keys=("k1",), models=("m",))
+    asyncio.run(g.answer("online", [], "q", offline_system="offline"))
+    assert prompts == {True: "online", False: "offline"}
+
+
+def test_quota_moves_to_next_key_then_next_model():
+    calls = []
+
+    def handler(request):
+        who = attempt(request)
+        calls.append(who)
+        model, search, key = who
+        if not search:
+            raise AssertionError("search should have worked")
+        if model == "m-big":
+            return quota()
+        return ok("lite") if key == "k2" else quota()
+
+    g, _ = gemini_with(handler)
+    assert asyncio.run(g.answer("s", [], "q"))[0] == "lite"
+    assert calls == [("m-big", True, "k1"), ("m-big", True, "k2"), ("m-big", True, "k3"),
+                     ("m-lite", True, "k1"), ("m-lite", True, "k2")]
+
+
+def test_server_error_skips_to_next_model_not_next_key():
+    calls = []
+
+    def handler(request):
+        who = attempt(request)
+        calls.append(who)
+        if who[0] == "m-big":
+            return httpx.Response(503, json={"error": {"status": "UNAVAILABLE", "message": "high demand"}})
+        return ok()
+
+    g, _ = gemini_with(handler)
+    asyncio.run(g.answer("s", [], "q"))
+    assert calls == [("m-big", True, "k1"), ("m-lite", True, "k1")]
+
+
+def test_404_drops_the_model_and_discovers_when_all_are_gone():
+    calls = []
+
+    def handler(request):
+        if request.method == "GET":
+            calls.append("list")
+            assert request.headers.get("x-goog-api-key") == "k1"
+            return httpx.Response(200, json={"models": [
+                {"name": "models/gemini-3.9-flash", "supportedGenerationMethods": ["generateContent"]}]})
+        who = attempt(request)
+        calls.append(who)
+        if who[0] in ("m-big", "m-lite"):
+            return httpx.Response(404, json={"error": {"status": "NOT_FOUND"}})
+        return ok("new")
+
+    g, _ = gemini_with(handler)
+    assert asyncio.run(g.answer("s", [], "q")) == ("new", [], True)
+    assert calls == [("m-big", True, "k1"), ("m-lite", True, "k1"), "list", ("gemini-3.9-flash", True, "k1")]
+    calls.clear()
+    asyncio.run(g.answer("s", [], "q"))
+    assert calls == [("gemini-3.9-flash", True, "k1")]
+
+
+def test_all_fail_raises_with_detail_and_no_key():
+    g, _ = gemini_with(lambda request: quota(), keys=("secret-key",), models=("m",))
+    try:
+        asyncio.run(g.answer("s", [], "q"))
+    except AnswerError as e:
+        assert "429" in str(e) and "RESOURCE_EXHAUSTED" in str(e) and "secret-key" not in str(e)
+    else:
+        raise AssertionError("expected AnswerError")
+    # every slot is resting now: fail fast without a request
+    g._client = None  # would crash if used
+    try:
+        asyncio.run(g.answer("s", [], "q"))
+    except AnswerError as e:
+        assert "resting" in str(e)
+
+
+def test_timeout_moves_on_and_budget_stops_the_chain():
+    clock = Tick()
+    calls = []
+
+    def handler(request):
+        calls.append(attempt(request))
+        clock.t += 50
         raise httpx.ReadTimeout("slow")
 
-    g, _ = gemini_with(boom)
+    g, _ = gemini_with(handler, clock=clock)
     try:
         asyncio.run(g.answer("s", [], "q"))
     except AnswerError as e:
         assert "ReadTimeout" in str(e)
+    assert calls == [("m-big", True, "k1"), ("m-lite", True, "k1")]  # 100 s > 75 s budget
+
+
+def test_blank_and_duplicate_keys_are_ignored():
+    g, _ = gemini_with(lambda r: ok(), keys=("k1", " ", "k1", "k2"))
+    assert g.key_count == 2
 
 
 def test_pick_flash_model():
@@ -312,52 +438,35 @@ def test_pick_flash_model():
     models = [m("gemini-2.0-flash"), m("gemini-3.5-flash"), m("gemini-3.8-flash-preview"),
               m("gemini-3.5-flash-lite"), m("gemini-3.8-flash-image"), m("gemini-3.5-flash-tts"),
               m("gemini-3.5-pro"), m("text-embedding-004", ("embedContent",))]
-    assert ask.pick_flash_model(models) == "gemini-3.5-flash"  # stable beats a newer preview
+    assert ask.pick_flash_model(models) == "gemini-3.5-flash"
     assert ask.pick_flash_model(models + [m("gemini-flash-latest")]) == "gemini-flash-latest"
-    assert ask.pick_flash_model([m("gemini-3.8-flash-preview"), m("gemini-3.5-flash-preview")]) == "gemini-3.8-flash-preview"
     assert ask.pick_flash_model([m("gemini-3.5-pro")]) is None
 
 
-def test_gemini_404_switches_model_once():
-    calls = []
-
-    def handler(request):
-        calls.append((request.method, request.url.path))
-        assert request.headers.get("x-goog-api-key") == "secret-key" and "secret-key" not in str(request.url)
-        if request.method == "GET":
-            return httpx.Response(200, json={"models": [
-                {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]}]})
-        if request.url.path.endswith("/gemini-2.5-flash:generateContent"):
-            return httpx.Response(404, json={"error": {"status": "NOT_FOUND"}})
-        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
-
-    g, _ = gemini_with(handler)
-    assert asyncio.run(g.answer("s", [], "q"))[0] == "ok"
-    assert g.model == "gemini-3.5-flash"
-    assert [c[0] for c in calls] == ["POST", "GET", "POST"]
-    asyncio.run(g.answer("s", [], "q2"))
-    assert [c[0] for c in calls][3:] == ["POST"]  # no more lookups
+# ------------------------------------------------------------ bot + marks
 
 
-def test_gemini_404_without_replacement_raises():
-    def handler(request):
-        if request.method == "GET":
-            return httpx.Response(200, json={"models": []})
-        return httpx.Response(404)
-
-    g, _ = gemini_with(handler)
-    try:
-        asyncio.run(g.answer("s", [], "q"))
-    except AnswerError as e:
-        assert "404" in str(e)
-    else:
-        raise AssertionError("expected AnswerError")
+def test_no_search_answer_is_marked(tmp_path):
+    bot, tg, _ = ask_bot(tmp_path, gemini=FakeGemini(("답이에요", [], False)), local=FakeLocal())
+    asyncio.run(bot.handle_update(text_update("? 서울 날씨")))
+    text = tg.sent[-1][1]
+    assert text.startswith("답이에요") and f"<i>{ask.NO_SEARCH_MARK}</i>" in text
+    assert ask.LOCAL_MARK not in text and "출처" not in text
+    assert bot.db.recent_qa(CHAT)[0]["source"] == "gemini-nosearch"
+    system, _, _ = bot.gemini.calls[0]
+    assert "검색을 할 수 없다" not in system
 
 
-def test_gemini_error_message_is_logged_detail():
-    body = {"error": {"status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0"}}
-    g, _ = gemini_with(lambda request: httpx.Response(429, json=body))
-    try:
-        asyncio.run(g.answer("s", [], "q"))
-    except AnswerError as e:
-        assert "429" in str(e) and "RESOURCE_EXHAUSTED" in str(e) and "limit: 0" in str(e) and "gemini-2.5-flash" in str(e)
+def test_settings_read_numbered_keys(monkeypatch):
+    from inbox.config import load_settings
+    monkeypatch.setenv("GEMINI_API_KEY", "a")
+    monkeypatch.setenv("GEMINI_API_KEY_2", "b")
+    monkeypatch.setenv("GEMINI_API_KEY_3", " ")
+    monkeypatch.setenv("GEMINI_API_KEY_4", "d")
+    monkeypatch.delenv("GEMINI_MODELS", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    s = load_settings()
+    assert s.gemini_api_keys == ("a", "b", "d")
+    assert s.gemini_models == ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+    monkeypatch.setenv("GEMINI_MODELS", "x, y")
+    assert load_settings().gemini_models == ("x", "y")

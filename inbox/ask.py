@@ -8,18 +8,22 @@ import re
 from datetime import datetime
 from html import escape
 import logging
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
 log = logging.getLogger(__name__)
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_GEMINI_MODEL = "gemini-flash-latest"  # Google's alias for the current Flash model
+# Free tier (2026-12): 3.8 Flash 20 requests/day, 3.5 Flash-Lite 500/day. Override with GEMINI_MODELS.
+DEFAULT_GEMINI_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+BENCH_SECONDS = 3600.0          # after a 429, skip that key/model/search slot this long
 DEFAULT_LOCAL_MODEL = "qwen3.5:9b"
 MAX_LINES = 8
 MAX_SOURCES = 2
 LOCAL_MARK = "(로컬 AI 답변)"
+NO_SEARCH_MARK = "(검색 없이 답변)"
 
 Turn = Tuple[str, str]            # (question, answer)
 Source = Tuple[str, str]          # (title, uri)
@@ -55,6 +59,7 @@ def voice_question(transcript: str) -> Optional[str]:
 
 
 def system_prompt(now: datetime, local: bool) -> str:
+    """local=True: no web access (Ollama, or Gemini with search off)."""
     base = (
         "너는 텔레그램에서 질문에 답하는 비서다. "
         f"현재 시각은 {now:%Y-%m-%d %H:%M} ({now.tzinfo})이다. "
@@ -87,11 +92,16 @@ def clean_answer(text: str, max_lines: int = MAX_LINES) -> str:
     return "\n".join(lines[:max_lines])
 
 
-def render(answer: str, sources: Sequence[Source] = (), local: bool = False, transcript: Optional[str] = None) -> str:
+def render(
+    answer: str, sources: Sequence[Source] = (), local: bool = False, transcript: Optional[str] = None,
+    searched: bool = True,
+) -> str:
     """Telegram HTML message for an answer."""
     parts = [escape(answer)]
     if local:
         parts.append(f"<i>{LOCAL_MARK}</i>")
+    elif not searched:
+        parts.append(f"<i>{NO_SEARCH_MARK}</i>")
     if sources:
         refs = " · ".join(f'<a href="{escape(uri, quote=True)}">{escape(title)}</a>' for title, uri in sources)
         parts.append(f"출처: {refs}")
@@ -124,23 +134,42 @@ def pick_flash_model(models: Sequence[Dict[str, Any]]) -> Optional[str]:
 
 
 class Gemini:
-    """generateContent with the google_search tool. The key travels in a header, never in the URL.
+    """generateContent through a chain of attempts. Keys travel in a header, never in the URL.
 
-    Google retires model names; on a 404 the client asks ListModels for the current Flash model once
-    and keeps using it until the process restarts."""
+    Order: every model with Google Search grounding, then every model without it. Within a model,
+    a 429 (quota) moves on to the next key and benches that key/model/search slot for an hour so
+    later questions do not waste a request on it. A 404 drops the model (Google retired it); when
+    every configured model is gone, ListModels supplies the current Flash model once. Other errors
+    (5xx, 400, timeout, empty answer) move on to the next model."""
 
-    def __init__(self, api_key: str, model: str, client: httpx.AsyncClient, timeout: float = 40.0) -> None:
-        self._key = api_key
-        self.model = model
+    def __init__(
+        self,
+        keys: Sequence[str],
+        models: Sequence[str],
+        client: httpx.AsyncClient,
+        timeout: float = 30.0,
+        budget: float = 75.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._keys = [k for k in dict.fromkeys(k.strip() for k in keys) if k]
+        self.models = [m for m in dict.fromkeys(m.strip() for m in models) if m]
         self._client = client
         self.timeout = timeout
-        self._rediscovered = False
+        self.budget = budget        # seconds for the whole chain, then the local model takes over
+        self._clock = clock
+        self._bench: Dict[Tuple[int, str, bool], float] = {}
+        self._dead: set = set()
+        self._discovered = False
+
+    @property
+    def key_count(self) -> int:
+        return len(self._keys)
 
     async def _discover(self) -> Optional[str]:
         try:
             resp = await self._client.get(
                 f"{GEMINI_BASE}/models", params={"pageSize": 1000},
-                headers={"x-goog-api-key": self._key}, timeout=self.timeout,
+                headers={"x-goog-api-key": self._keys[0]}, timeout=self.timeout,
             )
             if resp.status_code != 200:
                 return None
@@ -148,48 +177,89 @@ class Gemini:
         except (httpx.HTTPError, ValueError, AttributeError):
             return None
 
-    async def answer(self, system: str, history: Sequence[Turn], question: str) -> Tuple[str, List[Source]]:
+    async def _live_models(self) -> List[str]:
+        alive = [m for m in self.models if m not in self._dead]
+        if not alive and not self._discovered and self._keys:
+            self._discovered = True
+            found = await self._discover()
+            if found and found not in self._dead:
+                log.warning("gemini models %s not found; using %s", ",".join(self.models), found)
+                self.models.append(found)
+                alive = [found]
+        return alive
+
+    async def answer(
+        self, system: str, history: Sequence[Turn], question: str, offline_system: Optional[str] = None
+    ) -> Tuple[str, List[Source], bool]:
+        """Returns (text, sources, searched). `offline_system` replaces `system` for the attempts
+        without search. Raises AnswerError when every attempt failed."""
         contents: List[Dict[str, Any]] = []
         for q, a in history:
             contents.append({"role": "user", "parts": [{"text": q}]})
             contents.append({"role": "model", "parts": [{"text": a}]})
         contents.append({"role": "user", "parts": [{"text": question}]})
-        payload = {
-            "system_instruction": {"parts": [{"text": system}]},
-            "contents": contents,
-            "tools": [{"google_search": {}}],
-        }
-        resp = await self._generate(payload)
-        if resp.status_code == 404 and not self._rediscovered:
-            self._rediscovered = True
-            found = await self._discover()
-            if found and found != self.model:
-                log.warning("gemini model %s not found; switching to %s", self.model, found)
-                self.model = found
-                resp = await self._generate(payload)
-        if resp.status_code != 200:
-            raise AnswerError(f"gemini HTTP {resp.status_code} ({self.model}): {_error_detail(resp)}")  # 429 = quota
-        try:
-            data = resp.json()
-            cand = data["candidates"][0]
-        except (ValueError, KeyError, IndexError, TypeError):
-            raise AnswerError("gemini: no candidates") from None
-        parts = (cand.get("content") or {}).get("parts") or []
-        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
-        if not text:
-            raise AnswerError(f"gemini: empty answer ({cand.get('finishReason')})")
-        return text, grounding_sources(cand)
+        started = self._clock()
+        errors: List[str] = []
+        for search in (True, False):
+            prompt = system if search else (offline_system or system)
+            payload: Dict[str, Any] = {"system_instruction": {"parts": [{"text": prompt}]}, "contents": contents}
+            if search:
+                payload["tools"] = [{"google_search": {}}]
+            tried: set = set()
+            while True:  # a second round only when ListModels found a replacement for retired models
+                pending = [m for m in await self._live_models() if m not in tried]
+                if not pending:
+                    break
+                for model in pending:
+                    tried.add(model)
+                    for ki, key in enumerate(self._keys):
+                        now = self._clock()
+                        if now - started > self.budget:
+                            raise AnswerError("gemini: out of time; " + "; ".join(errors[-3:]))
+                        slot = (ki, model, search)
+                        if self._bench.get(slot, 0.0) > now:
+                            continue
+                        label = f"{model}{'+search' if search else ''} key{ki + 1}"
+                        try:
+                            resp = await self._client.post(
+                                f"{GEMINI_BASE}/models/{model}:generateContent",
+                                json=payload, headers={"x-goog-api-key": key}, timeout=self.timeout,
+                            )
+                        except httpx.HTTPError as e:
+                            errors.append(f"{label} {type(e).__name__}")
+                            log.warning("gemini attempt failed: %s", errors[-1])
+                            break  # slow or unreachable model: try the next model
+                        if resp.status_code == 200:
+                            try:
+                                text, sources = _parse(resp)
+                            except AnswerError as e:
+                                errors.append(f"{label} {e}")
+                                log.warning("gemini attempt failed: %s", errors[-1])
+                                break
+                            return text, (sources if search else []), search
+                        errors.append(f"{label} HTTP {resp.status_code}: {_error_detail(resp, 160)}")
+                        log.warning("gemini attempt failed: %s", errors[-1])
+                        if resp.status_code == 429:
+                            self._bench[slot] = now + BENCH_SECONDS
+                            continue  # quota: same model, next key
+                        if resp.status_code in (401, 403):
+                            continue  # this key is refused (revoked, wrong project): next key
+                        if resp.status_code == 404:
+                            self._dead.add(model)
+                        break  # 404 / 400 / 5xx: next model
+        raise AnswerError("; ".join(errors[-4:]) or "gemini: every key/model is resting after a 429")
 
-    async def _generate(self, payload: Dict[str, Any]) -> httpx.Response:
-        try:
-            return await self._client.post(
-                f"{GEMINI_BASE}/models/{self.model}:generateContent",
-                json=payload,
-                headers={"x-goog-api-key": self._key},
-                timeout=self.timeout,
-            )
-        except httpx.HTTPError as e:
-            raise AnswerError(f"gemini {type(e).__name__}") from None
+
+def _parse(resp: httpx.Response) -> Tuple[str, List[Source]]:
+    try:
+        cand = resp.json()["candidates"][0]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise AnswerError("no candidates") from None
+    parts = (cand.get("content") or {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
+    if not text:
+        raise AnswerError(f"empty answer ({cand.get('finishReason')})")
+    return text, grounding_sources(cand)
 
 
 def _error_detail(resp: httpx.Response, limit: int = 300) -> str:
